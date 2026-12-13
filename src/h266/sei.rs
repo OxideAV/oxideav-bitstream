@@ -1828,9 +1828,9 @@ mod tests {
             bp_use_alt_cpb_params_flag: false,
             ..VvcBufferingPeriod::default()
         };
-        for i in 0..=1usize {
+        for (i, delays) in bp.nal_initial_cpb[..2].iter_mut().enumerate() {
             for j in 0..=1u32 {
-                bp.nal_initial_cpb[i].push(VvcInitialCpbDelays {
+                delays.push(VvcInitialCpbDelays {
                     removal_delay: 9000 + j,
                     removal_offset: 100 + i as u32,
                     alt: Some((50, 60)),
@@ -1890,8 +1890,8 @@ mod tests {
         pt.pt_sublayer_delays_present_flag[0] = true;
         pt.pt_cpb_removal_delay_delta_enabled_flag[0] = true;
         pt.pt_cpb_removal_delay_delta_idx[0] = 2;
-        for i in 0..=1usize {
-            pt.nal_alt[i] = Some(VvcPtAltCpb {
+        for entry in &mut pt.nal_alt[..2] {
+            *entry = Some(VvcPtAltCpb {
                 initial_deltas: vec![(1, 2), (3, 4)],
                 cpb_delay_offset: 5,
                 dpb_delay_offset: 6,

@@ -108,16 +108,13 @@ fn ours(
             p("last_frame_idx", h.last_frame_idx.into());
             p("golden_frame_idx", h.gold_frame_idx.into());
         } else {
-            for i in 0..7 {
-                p(&format!("ref_frame_idx[{i}]"), h.ref_frame_idx[i].into());
+            for (i, &value) in h.ref_frame_idx.iter().enumerate() {
+                p(&format!("ref_frame_idx[{i}]"), value.into());
             }
         }
         if seq.frame_id_numbers_present_flag {
-            for i in 0..7 {
-                p(
-                    &format!("delta_frame_id_minus1[{i}]"),
-                    h.delta_frame_id_minus_1[i].into(),
-                );
+            for (i, &value) in h.delta_frame_id_minus_1.iter().enumerate() {
+                p(&format!("delta_frame_id_minus1[{i}]"), value.into());
             }
         }
         if let Some(i) = h.size.found_ref {
@@ -212,12 +209,9 @@ fn ours(
         p("segmentation_update_data", s.update_data.into());
     }
     if s.enabled && s.update_data {
-        for i in 0..8 {
-            for j in 0..8 {
-                p(
-                    &format!("feature_enabled[{i}][{j}]"),
-                    s.feature_enabled[i][j].into(),
-                );
+        for (i, features) in s.feature_enabled.iter().enumerate() {
+            for (j, &enabled) in features.iter().enumerate() {
+                p(&format!("feature_enabled[{i}][{j}]"), enabled.into());
             }
         }
     }
@@ -277,11 +271,11 @@ fn ours(
             1 => 2,
             _ => 3,
         };
-        for i in 0..seq.num_planes() {
-            p(
-                &format!("lr_type[{i}]"),
-                remap(h.lr.frame_restoration_type[i].code()).into(),
-            );
+        for (i, kind) in h.lr.frame_restoration_type[..seq.num_planes()]
+            .iter()
+            .enumerate()
+        {
+            p(&format!("lr_type[{i}]"), remap(kind.code()).into());
         }
     }
     if !h.coded_lossless {
@@ -303,8 +297,7 @@ fn ours(
     p("reduced_tx_set", h.reduced_tx_set.into());
     if !h.frame_is_intra {
         let g = &h.global_motion;
-        for r in 1..8 {
-            let ty = g.gm_type[r];
+        for (r, &ty) in g.gm_type.iter().enumerate().skip(1) {
             p(
                 &format!("is_global[{r}]"),
                 (ty != Av1WarpModel::Identity).into(),
