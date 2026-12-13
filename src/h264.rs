@@ -2,8 +2,8 @@
 //!
 //! This module parses just enough of an H.264 Annex-B bitstream to
 //! populate any of the slice-data HW backends' parameter buffers
-//! ([`VAPictureParameterBufferH264`], [`VdpPictureInfoH264`],
-//! [`VkVideoDecodeH264PictureInfoKHR`]). It does NOT handle:
+//! (`VAPictureParameterBufferH264`, `VdpPictureInfoH264`,
+//! `VkVideoDecodeH264PictureInfoKHR`). It does NOT handle:
 //!
 //! - DCT, entropy decode, inverse transform, motion compensation,
 //!   in-loop filtering — the GPU does all of that.

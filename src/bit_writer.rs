@@ -1,4 +1,4 @@
-//! Shared MSB-first bit writer — the inverse of [`BitReader`].
+//! Shared MSB-first bit writer — the inverse of [`BitReader`](crate::bit_reader::BitReader).
 //!
 //! [`BitWriter`] accumulates bits MSB-first into an internal byte
 //! buffer so that a value written with [`BitWriter::write_bits`] and
@@ -22,7 +22,7 @@
 //!
 //! This is an original primitive. No external bit-IO source was
 //! consulted; it is defined purely as the algebraic inverse of the
-//! in-crate [`BitReader`].
+//! in-crate [`BitReader`](crate::bit_reader::BitReader).
 
 use crate::BitstreamError;
 

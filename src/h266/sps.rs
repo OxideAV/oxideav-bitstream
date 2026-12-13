@@ -328,8 +328,7 @@ pub struct VvcChromaQpTable {
     /// `sps_qp_table_start_minus26[i]` se(v) — `-26 - QpBdOffset ..= 36`.
     pub sps_qp_table_start_minus26: i32,
     /// `(sps_delta_qp_in_val_minus1[i][j], sps_delta_qp_diff_val[i][j])`
-    /// pairs; the list length is `sps_num_points_in_qp_table_minus1[i]
-    /// + 1` (0..=`36 - sps_qp_table_start_minus26[i]`).
+    /// pairs; the list length is `sps_num_points_in_qp_table_minus1[i] + 1` (0..=`36 - sps_qp_table_start_minus26[i]`).
     pub points: Vec<(u32, u32)>,
 }
 

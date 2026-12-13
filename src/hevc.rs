@@ -116,7 +116,7 @@ pub fn is_irap(nal_unit_type: u8) -> bool {
 /// The walk is lossless: besides the fields the HW backends look at,
 /// the 48 constraint/reserved bits after the compatibility flags, the
 /// inter-sub-layer reserved bits and every coded sub-layer
-/// profile/level entry are retained so [`write_profile_tier_level`]
+/// profile/level entry are retained so `write_profile_tier_level`
 /// can reproduce the structure byte-exactly.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
