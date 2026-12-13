@@ -88,21 +88,15 @@ fn ours(h: &Vp9FrameHeader) -> Vec<(String, i64)> {
     if lf.delta_enabled {
         p("loop_filter_delta_update", lf.delta_update.into());
         if lf.delta_update {
-            for i in 0..4 {
-                p(
-                    &format!("update_ref_delta[{i}]"),
-                    lf.coded_ref_deltas[i].is_some().into(),
-                );
-                if let Some(d) = lf.coded_ref_deltas[i] {
+            for (i, &delta) in lf.coded_ref_deltas.iter().enumerate() {
+                p(&format!("update_ref_delta[{i}]"), delta.is_some().into());
+                if let Some(d) = delta {
                     p(&format!("loop_filter_ref_deltas[{i}]"), d.into());
                 }
             }
-            for i in 0..2 {
-                p(
-                    &format!("update_mode_delta[{i}]"),
-                    lf.coded_mode_deltas[i].is_some().into(),
-                );
-                if let Some(d) = lf.coded_mode_deltas[i] {
+            for (i, &delta) in lf.coded_mode_deltas.iter().enumerate() {
+                p(&format!("update_mode_delta[{i}]"), delta.is_some().into());
+                if let Some(d) = delta {
                     p(&format!("loop_filter_mode_deltas[{i}]"), d.into());
                 }
             }
@@ -122,12 +116,9 @@ fn ours(h: &Vp9FrameHeader) -> Vec<(String, i64)> {
                 "segmentation_abs_or_delta_update",
                 s.abs_or_delta_update.into(),
             );
-            for i in 0..8 {
-                for j in 0..4 {
-                    p(
-                        &format!("feature_enabled[{i}][{j}]"),
-                        s.feature_enabled[i][j].into(),
-                    );
+            for (i, features) in s.feature_enabled.iter().enumerate() {
+                for (j, &enabled) in features.iter().enumerate() {
+                    p(&format!("feature_enabled[{i}][{j}]"), enabled.into());
                 }
             }
         }

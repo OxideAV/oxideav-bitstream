@@ -220,15 +220,15 @@ fn read_segmentation_params(r: &mut BitReader<'_>, h: &mut Vp9UncompressedHeader
         let update_map = r.u(1) != 0;
         h.segmentation_update_map = update_map;
         if update_map {
-            for i in 0..7 {
+            for prob in &mut h.mb_segment_tree_probs {
                 let prob_coded = r.u(1);
-                h.mb_segment_tree_probs[i] = if prob_coded != 0 { r.u(8) as u8 } else { 255 };
+                *prob = if prob_coded != 0 { r.u(8) as u8 } else { 255 };
             }
             let temporal_update = r.u(1) != 0;
             h.segmentation_temporal_update = temporal_update;
-            for i in 0..3 {
+            for prob in &mut h.segment_pred_probs {
                 let prob_coded = if temporal_update { r.u(1) } else { 0 };
-                h.segment_pred_probs[i] = if prob_coded != 0 { r.u(8) as u8 } else { 255 };
+                *prob = if prob_coded != 0 { r.u(8) as u8 } else { 255 };
             }
         }
         let update_data = r.u(1) != 0;

@@ -1899,8 +1899,8 @@ mod tests {
         assert_eq!(&lists.list_4x4[0][..], &expected[..]);
         assert!(lists.present[1]);
         assert!(lists.use_default[1], "delta to 0 on j=0 selects default");
-        for i in 2..12 {
-            assert!(!lists.present[i], "list {i} absent");
+        for (i, &present) in lists.present.iter().enumerate().skip(2) {
+            assert!(!present, "list {i} absent");
         }
         assert!(!sps.qpprime_y_zero_transform_bypass_flag);
     }

@@ -661,9 +661,9 @@ pub fn parse_pps(nal_body: &[u8]) -> Result<VvcPps, BitstreamError> {
         p.partition = Some(parse_partition(&mut r, &p)?);
     }
     p.pps_cabac_init_present_flag = r.u(1) as u8;
-    for i in 0..2 {
-        p.pps_num_ref_idx_default_active_minus1[i] = r.ue()?;
-        if p.pps_num_ref_idx_default_active_minus1[i] > 14 {
+    for count in &mut p.pps_num_ref_idx_default_active_minus1 {
+        *count = r.ue()?;
+        if *count > 14 {
             return Err(BitstreamError::invalid(
                 "pps_num_ref_idx_default_active_minus1 > 14 (7.4.3.5)",
             ));
@@ -1058,13 +1058,13 @@ pub fn write_pps(p: &VvcPps) -> Result<Vec<u8>, BitstreamError> {
         }
     }
     w.write_bit(u32::from(p.pps_cabac_init_present_flag != 0));
-    for i in 0..2 {
-        if p.pps_num_ref_idx_default_active_minus1[i] > 14 {
+    for count in p.pps_num_ref_idx_default_active_minus1 {
+        if count > 14 {
             return Err(BitstreamError::invalid(
                 "pps_num_ref_idx_default_active_minus1 > 14 (7.4.3.5)",
             ));
         }
-        w.write_ue(p.pps_num_ref_idx_default_active_minus1[i])?;
+        w.write_ue(count)?;
     }
     w.write_bit(u32::from(p.pps_rpl1_idx_present_flag != 0));
     w.write_bit(u32::from(p.pps_weighted_pred_flag != 0));

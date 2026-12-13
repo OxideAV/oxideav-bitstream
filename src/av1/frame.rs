@@ -1285,21 +1285,21 @@ impl Av1RefState {
         let lag = usize::from(g.ar_coeff_lag);
         let num_pos_luma = 2 * lag * (lag + 1);
         let num_pos_chroma = if g.num_y_points != 0 {
-            for i in 0..num_pos_luma {
-                g.ar_coeffs_y_plus_128[i] = r.u(8) as u8;
+            for coeff in &mut g.ar_coeffs_y_plus_128[..num_pos_luma] {
+                *coeff = r.u(8) as u8;
             }
             num_pos_luma + 1
         } else {
             num_pos_luma
         };
         if g.chroma_scaling_from_luma || g.num_cb_points != 0 {
-            for i in 0..num_pos_chroma {
-                g.ar_coeffs_cb_plus_128[i] = r.u(8) as u8;
+            for coeff in &mut g.ar_coeffs_cb_plus_128[..num_pos_chroma] {
+                *coeff = r.u(8) as u8;
             }
         }
         if g.chroma_scaling_from_luma || g.num_cr_points != 0 {
-            for i in 0..num_pos_chroma {
-                g.ar_coeffs_cr_plus_128[i] = r.u(8) as u8;
+            for coeff in &mut g.ar_coeffs_cr_plus_128[..num_pos_chroma] {
+                *coeff = r.u(8) as u8;
             }
         }
         g.ar_coeff_shift_minus_6 = r.u(2) as u8;
@@ -1333,9 +1333,9 @@ impl Av1RefState {
                 return;
             }
             let src = self.slots[usize::from(h.frame_to_show_map_idx)];
-            for i in 0..NUM_REF_FRAMES {
+            for (i, dst) in self.slots.iter_mut().enumerate() {
                 if h.refresh_frame_flags & (1 << i) != 0 {
-                    self.slots[i] = Av1RefSlot { valid: true, ..src };
+                    *dst = Av1RefSlot { valid: true, ..src };
                 }
             }
             self.current_frame_id = src.frame_id;
@@ -1370,9 +1370,9 @@ impl Av1RefState {
                 Av1FilmGrain::default()
             },
         };
-        for i in 0..NUM_REF_FRAMES {
+        for (i, dst) in self.slots.iter_mut().enumerate() {
             if h.refresh_frame_flags & (1 << i) != 0 {
-                self.slots[i] = slot;
+                *dst = slot;
             }
         }
         self.current_frame_id = h.current_frame_id;
