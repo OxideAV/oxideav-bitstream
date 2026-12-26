@@ -364,6 +364,168 @@ pub fn parse_sequence_extension(bytes: &[u8]) -> Result<Mpeg2SequenceExtension, 
     Ok(e)
 }
 
+// ─────────────────────────── Picture units ──────────────────────────────────
+
+/// `picture_coding_type` of an I-picture (§6.3.9, Table 6-12).
+pub const PICTURE_CODING_TYPE_I: u8 = 1;
+/// `picture_coding_type` of a P-picture.
+pub const PICTURE_CODING_TYPE_P: u8 = 2;
+/// `picture_coding_type` of a B-picture.
+pub const PICTURE_CODING_TYPE_B: u8 = 3;
+
+/// `picture_structure` of a top field picture (§6.3.10, Table 6-14).
+pub const PICTURE_STRUCTURE_TOP_FIELD: u8 = 1;
+/// `picture_structure` of a bottom field picture.
+pub const PICTURE_STRUCTURE_BOTTOM_FIELD: u8 = 2;
+/// `picture_structure` of a frame picture.
+pub const PICTURE_STRUCTURE_FRAME: u8 = 3;
+
+/// Iterator over the start codes of a buffer: `(start_code_byte,
+/// payload_start_index)` like [`find_start_codes`], without the
+/// allocation, and lazy — a caller that stops at the first slice does
+/// not scan the slice data.
+pub fn start_codes(buf: &[u8]) -> StartCodes<'_> {
+    StartCodes { buf, pos: 0 }
+}
+
+/// See [`start_codes`].
+#[derive(Debug, Clone)]
+pub struct StartCodes<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl Iterator for StartCodes<'_> {
+    type Item = (u8, usize);
+
+    fn next(&mut self) -> Option<(u8, usize)> {
+        while self.pos + 3 < self.buf.len() {
+            let i = self.pos;
+            if self.buf[i] == 0 && self.buf[i + 1] == 0 && self.buf[i + 2] == 1 {
+                self.pos = i + 4;
+                return Some((self.buf[i + 3], i + 4));
+            }
+            self.pos += 1;
+        }
+        None
+    }
+}
+
+/// The headers of one coded picture: `picture_header()` (§6.2.3) and,
+/// in an MPEG-2 stream, its `picture_coding_extension()` (§6.2.3.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Mpeg2Picture {
+    pub header: Mpeg2PictureHeader,
+    /// `None` in an MPEG-1 stream (ISO/IEC 11172-2), which has no
+    /// extensions: every picture is then a progressive frame.
+    pub coding_extension: Option<Mpeg2PictureCodingExtension>,
+}
+
+impl Mpeg2Picture {
+    /// `picture_coding_type` is B: the picture is displayed before
+    /// the reference picture decoded ahead of it.
+    pub fn is_b_picture(&self) -> bool {
+        self.header.picture_coding_type == PICTURE_CODING_TYPE_B
+    }
+
+    /// `picture_structure` (§6.3.10); [`PICTURE_STRUCTURE_FRAME`]
+    /// without a coding extension.
+    pub fn picture_structure(&self) -> u8 {
+        self.coding_extension
+            .as_ref()
+            .map_or(PICTURE_STRUCTURE_FRAME, |e| e.picture_structure)
+    }
+
+    /// The picture is one field of a frame coded as two field
+    /// pictures.
+    pub fn is_field_picture(&self) -> bool {
+        matches!(
+            self.picture_structure(),
+            PICTURE_STRUCTURE_TOP_FIELD | PICTURE_STRUCTURE_BOTTOM_FIELD
+        )
+    }
+
+    /// Whether `next`, the picture that follows in the stream, is the
+    /// second field of the frame this picture is the first field of:
+    /// both are field pictures of opposite parity and carry the same
+    /// `temporal_reference` (§6.3.9: the two field pictures of a coded
+    /// frame share it; the rule is stated for `low_delay` 0).
+    pub fn is_completed_by(&self, next: &Mpeg2Picture) -> bool {
+        self.is_field_picture()
+            && next.is_field_picture()
+            && self.picture_structure() != next.picture_structure()
+            && self.header.temporal_reference == next.header.temporal_reference
+    }
+
+    /// The top field of the frame is output first: `top_field_first`
+    /// for a frame picture (§6.3.10); for a field picture, whether it
+    /// is a top field (the caller asks the first field of the pair).
+    /// `true` without a coding extension.
+    pub fn top_field_first(&self) -> bool {
+        match &self.coding_extension {
+            None => true,
+            Some(e) if e.picture_structure == PICTURE_STRUCTURE_FRAME => e.top_field_first != 0,
+            Some(e) => e.picture_structure == PICTURE_STRUCTURE_TOP_FIELD,
+        }
+    }
+
+    /// How long a frame picture is shown, per `repeat_first_field`
+    /// (§6.3.10): in an interlaced sequence (`progressive_sequence`
+    /// 0) the number of field periods, 2 or 3; in a progressive
+    /// sequence the number of frame periods, 1, 2 (`top_field_first`
+    /// 0) or 3. A field picture lasts one field period.
+    pub fn display_periods(&self, progressive_sequence: bool) -> u8 {
+        let Some(e) = &self.coding_extension else {
+            return 1;
+        };
+        if self.is_field_picture() {
+            return 1;
+        }
+        match (progressive_sequence, e.repeat_first_field != 0) {
+            (false, false) => 2,
+            (false, true) => 3,
+            (true, false) => 1,
+            (true, true) => 2 + u8::from(e.top_field_first != 0),
+        }
+    }
+}
+
+/// Find and parse the picture headers of a unit that holds one coded
+/// picture (any sequence / GOP headers before it are passed over).
+///
+/// The scan runs from the first `picture_start_code` to the first
+/// slice start code — or the next picture — and takes the
+/// `picture_coding_extension()` met on the way (§6.2.3:
+/// `extension_start_code` units follow the picture header). Slice data
+/// is not scanned. `Ok(None)` when the unit holds no picture start
+/// code; a picture header or coding extension cut short is an error.
+pub fn parse_picture(unit: &[u8]) -> Result<Option<Mpeg2Picture>, BitstreamError> {
+    let mut codes = start_codes(unit);
+    let Some((_, at)) = codes.find(|&(code, _)| code == START_CODE_PICTURE) else {
+        return Ok(None);
+    };
+    let mut picture = Mpeg2Picture {
+        header: parse_picture_header(&unit[at..])?,
+        coding_extension: None,
+    };
+    for (code, at) in codes {
+        match code {
+            START_CODE_EXTENSION
+                if unit
+                    .get(at)
+                    .is_some_and(|b| b >> 4 == EXTENSION_ID_PICTURE_CODING) =>
+            {
+                picture.coding_extension = Some(parse_picture_coding_extension(&unit[at..])?);
+                break;
+            }
+            START_CODE_PICTURE | START_CODE_SLICE_FIRST..=START_CODE_SLICE_LAST => break,
+            _ => {}
+        }
+    }
+    Ok(Some(picture))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -123,6 +123,17 @@ pub fn parse_sei_rbsp(rbsp: &[u8]) -> Result<Vec<SeiMessage>, BitstreamError> {
     Ok(out)
 }
 
+/// Whether a prefix SEI NAL unit (two-byte header first, emulation
+/// prevention in place) carries a `recovery_point()` message (§D.2.8,
+/// `payloadType` 6). Walks the `sei_message()` framing in place
+/// (§7.3.5) without allocating; `false` for any other NAL unit type
+/// and for a unit whose framing breaks before such a message.
+pub fn has_recovery_point(nal: &[u8]) -> bool {
+    nal.len() >= 2
+        && nal_header(nal[0], nal[1]).1 == NAL_TYPE_PREFIX_SEI
+        && crate::nal::sei_payload_types(&nal[2..]).any(|t| t == SEI_TYPE_RECOVERY_POINT)
+}
+
 /// Parse a prefix- or suffix-SEI NAL (two-byte NAL header at index
 /// 0..1) into raw messages.
 pub fn parse_sei_nal(nal: &[u8]) -> Result<Vec<SeiMessage>, BitstreamError> {

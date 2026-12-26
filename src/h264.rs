@@ -29,6 +29,7 @@
 use crate::BitstreamError;
 use crate::bit_reader::BitReader;
 
+pub mod avcc;
 pub mod dpb;
 pub mod poc;
 pub mod scaling;
@@ -339,6 +340,27 @@ pub struct H264Vui {
 }
 
 impl H264Vui {
+    /// `(colour_primaries, transfer_characteristics,
+    /// matrix_coefficients, video_full_range_flag)` when
+    /// `video_signal_type_present_flag` is set; the three code points
+    /// are 2 (unspecified) without a colour description (§E.2.1).
+    /// `None` when the VUI says nothing about the signal.
+    pub fn colour_description(&self) -> Option<(u8, u8, u8, bool)> {
+        if !self.video_signal_type_present_flag {
+            return None;
+        }
+        Some(if self.colour_description_present_flag {
+            (
+                self.colour_primaries,
+                self.transfer_characteristics,
+                self.matrix_coefficients,
+                self.video_full_range_flag,
+            )
+        } else {
+            (2, 2, 2, self.video_full_range_flag)
+        })
+    }
+
     /// Sample aspect ratio as `(width, height)` per Table E-1.
     /// Returns `None` for `aspect_ratio_idc == 0` (unspecified) and
     /// for the reserved band 17..=254.
@@ -597,6 +619,51 @@ impl H264Sps {
             self.display_width(),
             self.display_height(),
         )
+    }
+
+    /// `MaxDpbFrames` (§A.3.1 item h, §A.3.2 item f):
+    /// `Min( MaxDpbMbs / ( PicWidthInMbs * FrameHeightInMbs ), 16 )`
+    /// with `MaxDpbMbs` of the stream's level from Table A-1. Level 1b
+    /// (`level_idc` 9, or 11 with `constraint_set3_flag`) shares the
+    /// value of level 1. `None` for a `level_idc` the table does not
+    /// list.
+    pub fn max_dpb_frames(&self) -> Option<u32> {
+        let max_dpb_mbs: u32 = match self.level_idc {
+            9 | 10 => 396,
+            11 if self.constraint_set_flags & 0x10 != 0 => 396,
+            11 => 900,
+            12 | 13 | 20 => 2_376,
+            21 => 4_752,
+            22 | 30 => 8_100,
+            31 => 18_000,
+            32 => 20_480,
+            40 | 41 => 32_768,
+            42 => 34_816,
+            50 => 110_400,
+            51 | 52 => 184_320,
+            60..=62 => 696_320,
+            _ => return None,
+        };
+        let frame_mbs = u64::from(self.pic_width_in_mbs()) * u64::from(self.frame_height_in_mbs());
+        Some((u64::from(max_dpb_mbs) / frame_mbs.max(1)).min(16) as u32)
+    }
+
+    /// `max_num_reorder_frames` with the inference of §E.2.1 when the
+    /// VUI does not state it: 0 for the intra profiles (`profile_idc`
+    /// 44, 86, 100, 110, 122 or 244 with `constraint_set3_flag`),
+    /// otherwise `MaxDpbFrames`. The flag says whether the stream
+    /// states the value (`true`) or it is the level's upper bound.
+    /// An unlisted level falls back to 16, the largest DPB there is.
+    pub fn max_num_reorder_frames(&self) -> (u32, bool) {
+        match &self.vui {
+            Some(vui) if vui.bitstream_restriction_flag => (vui.max_num_reorder_frames, true),
+            _ if matches!(self.profile_idc, 44 | 86 | 100 | 110 | 122 | 244)
+                && self.constraint_set_flags & 0x10 != 0 =>
+            {
+                (0, true)
+            }
+            _ => (self.max_dpb_frames().unwrap_or(16), false),
+        }
     }
 
     /// Coded width in luma samples (pic_width_in_mbs * 16). 7.4.2.1.1.

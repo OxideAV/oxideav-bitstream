@@ -30,6 +30,7 @@ use crate::BitstreamError;
 use crate::bit_reader::BitReader;
 
 pub mod dpb;
+pub mod hvcc;
 pub mod scaling;
 pub mod sei;
 pub mod slice;
@@ -909,6 +910,27 @@ pub struct HevcVui {
 }
 
 impl HevcVui {
+    /// `(colour_primaries, transfer_characteristics, matrix_coeffs,
+    /// video_full_range_flag)` when `video_signal_type_present_flag`
+    /// is set; the three code points are 2 (unspecified) without a
+    /// colour description (§E.3.1). `None` when the VUI says nothing
+    /// about the signal.
+    pub fn colour_description(&self) -> Option<(u8, u8, u8, bool)> {
+        if !self.video_signal_type_present_flag {
+            return None;
+        }
+        Some(if self.colour_description_present_flag {
+            (
+                self.colour_primaries,
+                self.transfer_characteristics,
+                self.matrix_coeffs,
+                self.video_full_range_flag,
+            )
+        } else {
+            (2, 2, 2, self.video_full_range_flag)
+        })
+    }
+
     /// Sample aspect ratio `(width, height)` per Table E.1 (fixed
     /// band identical to H.264's Table E-1). `None` for unspecified
     /// (0) and the reserved band 17..=254.
