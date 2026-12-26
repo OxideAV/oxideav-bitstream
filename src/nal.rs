@@ -164,8 +164,11 @@ pub fn rbsp_offset_to_ebsp(ebsp: &[u8], rbsp_offset: usize) -> usize {
 
 use crate::BitstreamError;
 
+pub mod boundary;
 pub mod param_sets;
 pub mod scan;
+
+pub use boundary::{AccessUnitTracker, access_unit_ranges};
 
 pub use param_sets::{
     DEFAULT_MAX_PARAMETER_SET_LEN, Filed, NalCodec, ParameterSetKind, ParameterSetRef,
@@ -173,43 +176,211 @@ pub use param_sets::{
 };
 pub use scan::{RbspBytes, SeiPayloadTypes, rbsp_head, sei_payload_types};
 
+/// Why a length-prefixed walk stopped before the end of its buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LengthPrefixError {
+    /// The prefix width is not 1..=4 bytes.
+    LengthSize {
+        /// The width asked for.
+        length_size: usize,
+    },
+    /// The buffer ends inside a length prefix.
+    TruncatedPrefix {
+        /// Where the prefix starts.
+        offset: usize,
+        /// Bytes left from there (fewer than the prefix width).
+        available: usize,
+    },
+    /// A prefix declares more bytes than the buffer holds.
+    Overrun {
+        /// Where the prefix starts.
+        offset: usize,
+        /// The length it declares.
+        declared: usize,
+        /// Bytes left after the prefix.
+        available: usize,
+    },
+}
+
+impl core::fmt::Display for LengthPrefixError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            LengthPrefixError::LengthSize { length_size } => {
+                write!(f, "nal_length_size must be 1..=4 bytes, not {length_size}")
+            }
+            LengthPrefixError::TruncatedPrefix { offset, available } => write!(
+                f,
+                "length prefix at offset {offset} truncated ({available} bytes left)"
+            ),
+            LengthPrefixError::Overrun {
+                offset,
+                declared,
+                available,
+            } => write!(
+                f,
+                "NAL length {declared} declared at offset {offset} overruns the buffer \
+                 ({available} bytes left)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LengthPrefixError {}
+
+impl From<LengthPrefixError> for BitstreamError {
+    fn from(e: LengthPrefixError) -> Self {
+        match e {
+            LengthPrefixError::LengthSize { .. } => BitstreamError::invalid(e.to_string()),
+            _ => BitstreamError::unexpected_end(e.to_string()),
+        }
+    }
+}
+
+/// The NAL units of a length-prefixed buffer one at a time: see
+/// [`length_prefixed`].
+#[derive(Debug, Clone)]
+pub struct LengthPrefixed<'a> {
+    buf: &'a [u8],
+    length_size: usize,
+    pos: usize,
+    failed: bool,
+}
+
+impl<'a> LengthPrefixed<'a> {
+    /// Offset of the next length prefix — after an error, of the one
+    /// that could not be honoured. Everything before it was returned
+    /// as whole NAL units.
+    pub fn offset(&self) -> usize {
+        self.pos
+    }
+
+    /// The bytes not walked: empty after a clean end, else from the
+    /// prefix the walk stopped at.
+    pub fn remainder(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
+}
+
+impl<'a> Iterator for LengthPrefixed<'a> {
+    type Item = Result<&'a [u8], LengthPrefixError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.pos >= self.buf.len() {
+            return None;
+        }
+        let fail = |this: &mut Self, e| {
+            this.failed = true;
+            Some(Err(e))
+        };
+        if !(1..=4).contains(&self.length_size) {
+            let length_size = self.length_size;
+            return fail(self, LengthPrefixError::LengthSize { length_size });
+        }
+        let offset = self.pos;
+        let rest = &self.buf[offset..];
+        let Some((prefix, body)) = rest.split_at_checked(self.length_size) else {
+            let available = rest.len();
+            return fail(
+                self,
+                LengthPrefixError::TruncatedPrefix { offset, available },
+            );
+        };
+        // At most four bytes: fits a u32, and usize wherever a slice does.
+        let declared = prefix.iter().fold(0u32, |n, &b| n << 8 | u32::from(b));
+        let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+        let Some(nal) = body.get(..declared) else {
+            let available = body.len();
+            return fail(
+                self,
+                LengthPrefixError::Overrun {
+                    offset,
+                    declared,
+                    available,
+                },
+            );
+        };
+        self.pos = offset + self.length_size + declared;
+        Some(Ok(nal))
+    }
+}
+
+impl core::iter::FusedIterator for LengthPrefixed<'_> {}
+
+/// Walk a length-prefixed buffer (ISO/IEC 14496-15 samples:
+/// `length_size` bytes of big-endian length before each NAL unit)
+/// lazily. Each item is one NAL unit; the first prefix that cannot be
+/// honoured yields one [`LengthPrefixError`] and ends the walk, with
+/// [`LengthPrefixed::offset`] left at that prefix. Nothing is
+/// allocated and no length is trusted beyond the buffer.
+pub fn length_prefixed(buf: &[u8], length_size: usize) -> LengthPrefixed<'_> {
+    LengthPrefixed {
+        buf,
+        length_size,
+        pos: 0,
+        failed: false,
+    }
+}
+
+/// What [`walk_length_prefixed`] found in a buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct LengthPrefixedUnits<'a> {
+    /// The NAL units that lie whole inside the buffer, in order.
+    pub nals: Vec<&'a [u8]>,
+    /// Bytes those units and their prefixes take: the buffer length
+    /// when there is no error, else the offset of the failing prefix.
+    pub consumed: usize,
+    /// Why the walk stopped early, if it did.
+    pub error: Option<LengthPrefixError>,
+}
+
+impl<'a> LengthPrefixedUnits<'a> {
+    /// The whole buffer was NAL units.
+    pub fn is_complete(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// The units when the whole buffer was walked, else the error —
+    /// what [`split_length_prefixed`] returns.
+    pub fn into_result(self) -> Result<Vec<&'a [u8]>, BitstreamError> {
+        match self.error {
+            None => Ok(self.nals),
+            Some(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Split a length-prefixed buffer into NAL units, keeping the good
+/// ones when a later prefix is truncated or overruns the buffer
+/// instead of failing the whole buffer like [`split_length_prefixed`]:
+/// a sample cut short by a lossy transport still yields the units
+/// that arrived whole.
+pub fn walk_length_prefixed(buf: &[u8], length_size: usize) -> LengthPrefixedUnits<'_> {
+    let mut walk = length_prefixed(buf, length_size);
+    let mut out = LengthPrefixedUnits::default();
+    for item in walk.by_ref() {
+        match item {
+            Ok(nal) => out.nals.push(nal),
+            Err(e) => out.error = Some(e),
+        }
+    }
+    out.consumed = walk.offset();
+    out
+}
+
 /// Split a length-prefixed stream into NAL-unit body slices.
 ///
 /// `length_size` is the prefix width in bytes (1..=4). Every declared
 /// length is validated against the remaining bytes before slicing —
 /// a truncated final unit yields [`BitstreamError::UnexpectedEnd`].
+/// [`walk_length_prefixed`] is the tolerant form.
 pub fn split_length_prefixed(buf: &[u8], length_size: usize) -> Result<Vec<&[u8]>, BitstreamError> {
+    // An empty buffer still answers for its prefix width.
     if !(1..=4).contains(&length_size) {
-        return Err(BitstreamError::invalid(
-            "nal_length_size must be 1..=4 bytes",
-        ));
+        return Err(LengthPrefixError::LengthSize { length_size }.into());
     }
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < buf.len() {
-        if i + length_size > buf.len() {
-            return Err(BitstreamError::unexpected_end(
-                "length prefix truncated at end of stream",
-            ));
-        }
-        let mut len = 0usize;
-        for &b in &buf[i..i + length_size] {
-            len = (len << 8) | b as usize;
-        }
-        i += length_size;
-        let end = i
-            .checked_add(len)
-            .ok_or_else(|| BitstreamError::invalid("NAL length overflow"))?;
-        if end > buf.len() {
-            return Err(BitstreamError::unexpected_end(format!(
-                "declared NAL length {len} overruns stream ({} bytes left)",
-                buf.len() - i
-            )));
-        }
-        out.push(&buf[i..end]);
-        i = end;
-    }
-    Ok(out)
+    walk_length_prefixed(buf, length_size).into_result()
 }
 
 /// Convert a length-prefixed stream to an Annex-B byte stream. Every
@@ -452,6 +623,116 @@ mod tests {
             split_length_prefixed(&[0], 5).unwrap_err(),
             BitstreamError::InvalidData(_)
         ));
+    }
+
+    #[test]
+    fn tolerant_walk_keeps_the_good_units() {
+        // Two whole units, then one that declares 9 bytes and has 2.
+        let buf = [0, 2, 0x67, 0xAA, 0, 1, 0x68, 0, 9, 0x65, 0x88];
+        let walk = walk_length_prefixed(&buf, 2);
+        assert_eq!(walk.nals, vec![&[0x67, 0xAA][..], &[0x68][..]]);
+        assert_eq!(walk.consumed, 7);
+        assert_eq!(
+            walk.error,
+            Some(LengthPrefixError::Overrun {
+                offset: 7,
+                declared: 9,
+                available: 2
+            })
+        );
+        assert!(!walk.is_complete());
+        assert!(matches!(
+            walk.into_result(),
+            Err(BitstreamError::UnexpectedEnd(_))
+        ));
+        // The lazy form stops at the same place, once.
+        let mut it = length_prefixed(&buf, 2);
+        assert_eq!(it.next(), Some(Ok(&[0x67, 0xAA][..])));
+        assert_eq!(it.next(), Some(Ok(&[0x68][..])));
+        assert!(matches!(
+            it.next(),
+            Some(Err(LengthPrefixError::Overrun { .. }))
+        ));
+        assert_eq!(it.next(), None);
+        assert_eq!(it.offset(), 7);
+        assert_eq!(it.remainder(), &buf[7..]);
+
+        // A prefix cut short.
+        let walk = walk_length_prefixed(&buf[..8], 2);
+        assert_eq!(walk.nals.len(), 2);
+        assert_eq!(
+            walk.error,
+            Some(LengthPrefixError::TruncatedPrefix {
+                offset: 7,
+                available: 1
+            })
+        );
+        // A clean buffer, zero-length units included.
+        let walk = walk_length_prefixed(&[0, 0, 0, 1, 0x09], 2);
+        assert_eq!(walk.nals, vec![&[][..], &[0x09][..]]);
+        assert_eq!((walk.consumed, walk.error), (5, None));
+        let walk = walk_length_prefixed(&[], 4);
+        assert!(walk.nals.is_empty() && walk.is_complete());
+        // A width that is none.
+        for size in [0, 5, usize::MAX] {
+            let walk = walk_length_prefixed(&[1, 2, 3], size);
+            assert!(walk.nals.is_empty());
+            assert_eq!(walk.consumed, 0);
+            assert_eq!(
+                walk.error,
+                Some(LengthPrefixError::LengthSize { length_size: size })
+            );
+        }
+        // The largest length a prefix can declare.
+        let walk = walk_length_prefixed(&[0xFF, 0xFF, 0xFF, 0xFF, 1], 4);
+        assert_eq!(
+            walk.error,
+            Some(LengthPrefixError::Overrun {
+                offset: 0,
+                declared: u32::MAX as usize,
+                available: 1
+            })
+        );
+    }
+
+    #[test]
+    fn tolerant_walk_agrees_with_the_strict_split() {
+        // Every prefix of a 3-unit buffer, every width: the units are a
+        // prefix of the whole split, lie in order, and the strict
+        // split succeeds exactly when the walk is complete.
+        let mut seed = 0x2545_F491u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for size in 1usize..=4 {
+            for _ in 0..200 {
+                let mut buf = Vec::new();
+                for _ in 0..3 {
+                    let len = (next() % 6) as usize;
+                    buf.extend_from_slice(&(len as u32).to_be_bytes()[4 - size..]);
+                    buf.extend((0..len).map(|_| next() as u8));
+                }
+                for cut in 0..=buf.len() {
+                    let walk = walk_length_prefixed(&buf[..cut], size);
+                    let strict = split_length_prefixed(&buf[..cut], size);
+                    assert_eq!(strict.is_ok(), walk.is_complete());
+                    assert!(walk.consumed <= cut);
+                    let total: usize = walk.nals.iter().map(|n| n.len() + size).sum();
+                    assert_eq!(total, walk.consumed);
+                    if let Ok(nals) = strict {
+                        assert_eq!(nals, walk.nals);
+                        assert_eq!(walk.consumed, cut);
+                    }
+                }
+                // Arbitrary bytes never panic.
+                let noise: Vec<u8> = (0..next() % 40).map(|_| next() as u8).collect();
+                let walk = walk_length_prefixed(&noise, size);
+                assert!(walk.consumed <= noise.len());
+            }
+        }
     }
 
     #[test]
