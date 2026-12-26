@@ -281,6 +281,28 @@ fn parser_and_order_count() {
         &mut poc,
         &nal(NAL_TYPE_CRA, 0, 0, &format!("1 {cra_ph}")),
     );
+    // A PPS re-filed between a PH unit and its slice, now naming an
+    // SPS that was never sent: the slice keeps the SPS its picture
+    // header was read against.
+    feed(
+        &mut parser,
+        &mut poc,
+        &nal(NAL_TYPE_PH, 0, 0, &ph_bits(0, 9, None)),
+    );
+    assert_eq!(
+        parser.process_nal(&nal(NAL_TYPE_PPS, 0, 0, "000101 1100 0")),
+        Ok(VvcEvent::Pps(5))
+    );
+    match parser
+        .process_nal(&nal(NAL_TYPE_TRAIL, 0, 0, "0 1"))
+        .unwrap()
+    {
+        VvcEvent::Slice(s) => assert!(s.sps_id == 3 && parser.sps(s.sps_id).is_some()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(parser.process_nal(&pps()), Ok(VvcEvent::Pps(5)));
+    feed(&mut parser, &mut poc, &[0, NAL_TYPE_EOS << 3 | 1]);
+
     assert_eq!(
         counts,
         [

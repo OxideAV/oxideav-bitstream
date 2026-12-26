@@ -50,3 +50,9 @@ name = "streams"
 path = "fuzz_targets/streams.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "bridge"
+path = "fuzz_targets/bridge.rs"
+test = false
+doc = false

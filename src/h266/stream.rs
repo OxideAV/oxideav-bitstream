@@ -81,9 +81,9 @@ pub struct VvcParser {
     sps: [Option<Box<StoredSps>>; VVC_SPS_ID_COUNT],
     /// `pps_seq_parameter_set_id` by `pps_pic_parameter_set_id`.
     sps_of_pps: [Option<u8>; VVC_PPS_ID_COUNT],
-    /// Picture header of the picture unit being read, and whether a
-    /// slice has used it yet.
-    current: Option<(VvcPictureHeader, bool)>,
+    /// Picture header of the picture unit being read, the id of the
+    /// SPS it was read against, and whether a slice has used it yet.
+    current: Option<(VvcPictureHeader, u8, bool)>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,9 +197,10 @@ impl VvcParser {
                 let pps_id = peek_picture_header_pps_id(nal)?.ok_or_else(|| {
                     BitstreamError::invalid("PH NAL unit without a picture header")
                 })?;
-                let sps = self.sps_of_pps(pps_id).ok_or_else(|| missing(pps_id))?;
+                let sps_id = self.sps_id_of_pps(pps_id).ok_or_else(|| missing(pps_id))?;
+                let sps = self.sps(sps_id).ok_or_else(|| missing(pps_id))?;
                 let ph = parse_picture_header_with_sps(nal, sps)?;
-                self.current = Some((ph.clone(), false));
+                self.current = Some((ph.clone(), sps_id, false));
                 Ok(VvcEvent::PictureHeader(ph))
             }
             NAL_TYPE_EOS => {
@@ -217,23 +218,25 @@ impl VvcParser {
 
     fn slice(&mut self, nal: &[u8], t: u8, temporal_id: u8) -> Result<VvcEvent, BitstreamError> {
         let in_slice = parse_slice_picture_header(nal, |pps_id| self.sps_of_pps(pps_id))?;
-        let (picture_header, first_of_picture) = match in_slice {
+        let (picture_header, sps_id, first_of_picture) = match in_slice {
             Some(ph) => {
                 // Such a slice is a whole picture (§7.4.2.4.4).
                 self.current = None;
-                (ph, true)
+                let pps_id = ph.ph_pic_parameter_set_id;
+                let sps_id = self.sps_id_of_pps(pps_id).ok_or_else(|| missing(pps_id))?;
+                (ph, sps_id, true)
             }
             None => {
-                let (ph, used) = self.current.as_mut().ok_or_else(|| {
+                // The parameter sets the PH unit was read against stay
+                // the picture's, whatever was filed since.
+                let (ph, sps_id, used) = self.current.as_mut().ok_or_else(|| {
                     BitstreamError::invalid("slice without a picture header before it")
                 })?;
                 let first = !*used;
                 *used = true;
-                (ph.clone(), first)
+                (ph.clone(), *sps_id, first)
             }
         };
-        let pps_id = picture_header.ph_pic_parameter_set_id;
-        let sps_id = self.sps_id_of_pps(pps_id).ok_or_else(|| missing(pps_id))?;
         Ok(VvcEvent::Slice(Box::new(VvcSlice {
             nal_unit_type: t,
             temporal_id,

@@ -51,21 +51,26 @@ impl<'a> RbspBytes<'a> {
         self.pos
     }
 
-    /// `true` when what is left is nothing, or `rbsp_trailing_bits()`
-    /// (a `0x80` byte) with at most zero bytes after it — i.e.
-    /// `more_rbsp_data()` is false at a byte boundary.
-    fn only_trailing_bits_left(&self) -> bool {
-        let rest = &self.ebsp[self.pos.min(self.ebsp.len())..];
-        let significant = rest.iter().rev().skip_while(|&&b| b == 0 || b == 3).count();
-        significant == 0 || (significant == 1 && rest[0] == 0x80)
-    }
-
     /// Skip `n` RBSP bytes; `false` when the payload ends first.
-    fn skip_bytes(&mut self, n: u64) -> bool {
-        for _ in 0..n {
+    ///
+    /// Emulation prevention only happens behind zero bytes, so runs
+    /// without any are stepped over whole.
+    fn skip_bytes(&mut self, mut n: u64) -> bool {
+        while n > 0 {
+            if self.zeros == 0 {
+                let rest = &self.ebsp[self.pos.min(self.ebsp.len())..];
+                let take = rest.len().min(usize::try_from(n).unwrap_or(usize::MAX));
+                let run = rest[..take].iter().position(|&b| b == 0).unwrap_or(take);
+                self.pos += run;
+                n -= run as u64;
+                if n == 0 {
+                    break;
+                }
+            }
             if self.next().is_none() {
                 return false;
             }
+            n -= 1;
         }
         true
     }
@@ -101,8 +106,20 @@ impl Iterator for RbspBytes<'_> {
 /// first message whose declared size overruns the NAL unit; the work is
 /// bounded by the length of the input.
 pub fn sei_payload_types(ebsp: &[u8]) -> SeiPayloadTypes<'_> {
+    // Where the data ends: before the trailing zero bytes and the
+    // emulation prevention bytes among them (a 0x03 behind two zero
+    // bytes is always one).
+    let mut end = ebsp.len();
+    while end > 0
+        && (ebsp[end - 1] == 0
+            || (ebsp[end - 1] == 3 && end >= 3 && ebsp[end - 3..end - 1] == [0, 0]))
+    {
+        end -= 1;
+    }
     SeiPayloadTypes {
         bytes: RbspBytes::new(ebsp),
+        end,
+        started: false,
         done: false,
     }
 }
@@ -111,6 +128,10 @@ pub fn sei_payload_types(ebsp: &[u8]) -> SeiPayloadTypes<'_> {
 #[derive(Debug, Clone)]
 pub struct SeiPayloadTypes<'a> {
     bytes: RbspBytes<'a>,
+    /// Offset past the last byte that is neither a trailing zero nor
+    /// an emulation prevention byte among the trailing zeros.
+    end: usize,
+    started: bool,
     done: bool,
 }
 
@@ -133,10 +154,20 @@ impl Iterator for SeiPayloadTypes<'_> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
-        if self.done || self.bytes.only_trailing_bits_left() {
+        // §7.3.2.3: sei_message() is read once, then again while
+        // more_rbsp_data(): at a byte boundary that is false when only
+        // rbsp_trailing_bits() (a 0x80 byte, then zero bytes) is left.
+        let ebsp = self.bytes.ebsp;
+        let mut pos = self.bytes.position();
+        if self.bytes.zeros >= 2 && ebsp.get(pos) == Some(&3) {
+            pos += 1; // an emulation prevention byte comes first
+        }
+        let only_trailing_bits = pos >= self.end || (pos + 1 == self.end && ebsp[pos] == 0x80);
+        if self.done || (self.started && only_trailing_bits) {
             self.done = true;
             return None;
         }
+        self.started = true;
         let message = (|| {
             let payload_type = self.number()?;
             let payload_size = self.number()?;
@@ -174,6 +205,34 @@ mod tests {
         }
     }
 
+    /// Skipping lands where reading byte by byte does, whatever the
+    /// mix of zero runs and emulation prevention.
+    #[test]
+    fn skipping_matches_reading() {
+        let mut ebsp = Vec::new();
+        let mut x = 0x2545_F491u32;
+        for _ in 0..600 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            ebsp.push([0, 0, 0, 3, 3, 1, 0xFF, 0x80][(x >> 7) as usize % 8]);
+        }
+        let total = RbspBytes::new(&ebsp).count() as u64;
+        for start in [0u64, 1, 7, 100] {
+            for n in [0u64, 1, 2, 3, 5, 64, 300, total, total + 1, u64::MAX] {
+                let mut read = RbspBytes::new(&ebsp);
+                let mut skip = RbspBytes::new(&ebsp);
+                assert!(skip.skip_bytes(start));
+                for _ in 0..start {
+                    read.next();
+                }
+                let reached = (0..n.min(total + 2)).all(|_| read.next().is_some());
+                assert_eq!(skip.skip_bytes(n), reached, "start {start}, n {n}");
+                assert_eq!(skip.next(), read.next(), "start {start}, n {n}");
+            }
+        }
+    }
+
     #[test]
     fn sei_types_and_sizes() {
         // user_data_unregistered (5, two bytes), recovery_point (6, one
@@ -192,7 +251,21 @@ mod tests {
         // First message fine, second truncated in its size.
         assert_eq!(sei_payload_types(&[1, 0, 6, 0xFF]).collect::<Vec<_>>(), [1]);
         assert_eq!(sei_payload_types(&[]).count(), 0);
+        // The first message is read whatever follows (§7.3.2.3), as
+        // the allocating parser does: type 0x80, no size.
         assert_eq!(sei_payload_types(&[0x80]).count(), 0);
+        assert_eq!(sei_payload_types(&[0, 0, 0, 0]).collect::<Vec<_>>(), [0]);
+        // Trailing bits behind an emulation prevention byte.
+        assert_eq!(
+            sei_payload_types(&[5, 2, 0, 0, 3, 0x80]).collect::<Vec<_>>(),
+            [5]
+        );
+        // Trailing bits behind cabac_zero_words with emulation
+        // prevention end the walk.
+        assert_eq!(
+            sei_payload_types(&[6, 1, 0xC4, 0x80, 0, 0, 3, 0, 0, 3]).collect::<Vec<_>>(),
+            [6]
+        );
         // Megabytes of ff_byte: one pass, no message.
         assert_eq!(sei_payload_types(&vec![0xFF; 1 << 20]).count(), 0);
     }

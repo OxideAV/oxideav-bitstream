@@ -928,7 +928,9 @@ pub fn parse_sps(nal_body: &[u8]) -> Result<VvcSps, BitstreamError> {
         )?);
     }
     s.sps_log2_min_luma_coding_block_size_minus2 = r.ue()?;
-    let min_cb_log2 = s.sps_log2_min_luma_coding_block_size_minus2 + 2;
+    let min_cb_log2 = s
+        .sps_log2_min_luma_coding_block_size_minus2
+        .saturating_add(2);
     if min_cb_log2 > 6.min(s.ctb_log2_size_y()) {
         return Err(BitstreamError::invalid(format!(
             "MinCbLog2SizeY = {min_cb_log2} > Min(6, CtbLog2SizeY = {}) (7.4.3.4)",
@@ -1400,7 +1402,9 @@ pub fn write_sps(s: &VvcSps) -> Result<Vec<u8>, BitstreamError> {
             ));
         }
     }
-    let min_cb_log2 = s.sps_log2_min_luma_coding_block_size_minus2 + 2;
+    let min_cb_log2 = s
+        .sps_log2_min_luma_coding_block_size_minus2
+        .saturating_add(2);
     if min_cb_log2 > 6.min(s.ctb_log2_size_y()) {
         return Err(BitstreamError::invalid(
             "MinCbLog2SizeY > Min(6, CtbLog2SizeY) (7.4.3.4)",

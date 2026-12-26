@@ -180,8 +180,18 @@ impl NalCodec {
         let Some(kind) = self.parameter_set_kind(t) else {
             return Ok(None);
         };
-        let (rbsp, len) = rbsp_head::<128>(&nal[self.header_len()..]);
-        let mut r = BitReader::new(&rbsp[..len]);
+        // The H.265 SPS id sits behind profile_tier_level(): up to
+        // 792 bits. Every other id is within the first 12 bytes.
+        let payload = &nal[self.header_len()..];
+        let (long, short);
+        let rbsp: &[u8] = if (self, kind) == (NalCodec::Hevc, ParameterSetKind::Sps) {
+            long = rbsp_head::<128>(payload);
+            &long.0[..long.1]
+        } else {
+            short = rbsp_head::<16>(payload);
+            &short.0[..short.1]
+        };
+        let mut r = BitReader::new(rbsp);
         let limit = |kind| self.id_count(kind) as u32 - 1;
         let mut sps_id = None;
         let id = match (self, kind) {
