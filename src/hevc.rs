@@ -16,6 +16,10 @@
 //!
 //! - SCC / Scalable / Multiview / 3D extension payloads (Annex F/I
 //!   syntax; the presence flags themselves parse).
+//!   [`parse_sps_nal_general`] / [`parse_pps_nal_general`] return the
+//!   general syntax of such parameter sets with the payloads unread,
+//!   and [`slice::parse_slice_segment_header_head`] the part of their
+//!   slice headers that display order takes.
 //! - Dependent slice segments in the *slice-header* walk.
 //!
 //! # Spec references

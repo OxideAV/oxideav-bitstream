@@ -83,7 +83,11 @@ src/
 │                    # write_te / write_ns / write_su / write_uvlc /
 │                    # write_le / write_signed_magnitude / write_bytes)
 ├── nal.rs           # shared ebsp_to_rbsp + rbsp_to_ebsp (H.264 7.4.1.1 /
-│                    # H.265 7.4.1.1 / H.266 7.3.1.1 +7.4.2.1)
+│                    # H.265 7.4.1.1 / H.266 7.3.1.1 +7.4.2.1), Annex B ↔
+│                    # length-prefixed framing, tolerant length-prefixed walk
+├── nal/boundary.rs  # picture / access unit starts from one NAL unit
+│                    # (NalCodec::starts_picture / starts_access_unit),
+│                    # AccessUnitTracker
 ├── h264.rs          # H.264 SPS / PPS / minimal slice header
 │                    # (re-exports ebsp_to_rbsp from nal)
 ├── h264/slice.rs    # H.264 complete slice header (§7.3.3)
@@ -94,7 +98,9 @@ src/
 ├── h264/scaling.rs  # H.264 scaling lists in effect (Table 7-2 rules)
 ├── hevc.rs          # HEVC VPS / SPS / PPS / minimal slice header
 │                    # (re-exports ebsp_to_rbsp from nal)
-├── hevc/slice.rs    # HEVC complete slice segment header (§7.3.6)
+├── hevc/slice.rs    # HEVC complete slice segment header (§7.3.6), its
+│                    # head for SCC / multilayer / 3D sequences, order
+│                    # count peek
 ├── hevc/stream.rs   # HEVC parameter-set tables + per-NAL events
 ├── hevc/dpb.rs      # HEVC POC, RPS marking, reference lists (§8.3)
 ├── hevc/scaling.rs  # HEVC scaling lists in effect (§7.4.5)
@@ -115,7 +121,11 @@ src/
 ├── h266/sei.rs      # H.266 SEI framing (7.3.6) + Annex-D payloads (BP /
 │                    # PT / DUI / nesting / SLI / manifest / prefix / CREI),
 │                    # decode + byte-exact encode
-├── mpeg2.rs         # MPEG-2 sequence + picture + extension headers
+├── mpeg2.rs         # MPEG-2 sequence + picture + extension headers,
+│                    # elementary stream → one unit per picture
+├── mpeg4part2.rs    # MPEG-4 Part 2 start codes, elementary stream → one
+│                    # unit per VOP, Video Object Layer head (§6.2.3)
+├── jpeg.rs          # JPEG marker segments + frame header (T.81 §B.2.2)
 ├── vc1.rs           # VC-1 sequence + entry-point + picture header
 ├── vp8.rs           # VP8 keyframe header + IVF demuxer
 ├── vp9.rs           # VP9 uncompressed header — parse + keyframe writer
@@ -125,6 +135,7 @@ src/
 ├── av1.rs           # AV1 leb128 reader+writer, OBU walker+emitter, key-frame
 │                    # headers, sequence-header writer
 ├── av1/sequence.rs  # AV1 complete sequence header (all operating points)
+├── av1/av1c.rs      # AV1CodecConfigurationRecord (av1C) parse + write
 └── av1/frame.rs     # AV1 every-frame-type header + reference state (§7.20/
                      # §7.21), set_frame_refs, setup_shear, tile groups
 ```
@@ -162,7 +173,26 @@ byte slice `x`, including the trailing-zero guard case
 `split_length_prefixed` re-frame Annex-B start-code streams to and
 from the 1–4-byte big-endian length-prefixed form used by ISO
 base-media sample framing, validating every declared length against
-the actual bytes.
+the actual bytes. `walk_length_prefixed` (and the lazy
+`length_prefixed`) is the tolerant form: a sample cut short yields the
+NAL units that arrived whole, the bytes they take, and a typed
+`LengthPrefixError` — `TruncatedPrefix` or `Overrun`, with the offset,
+the declared length and what was left — instead of failing the buffer.
+
+`nal::boundary` tells where pictures and access units begin from one
+NAL unit at a time, without a parameter set: `NalCodec::starts_picture`
+reads the first bit of the slice header (`first_mb_in_slice` equal to
+0, `first_slice_segment_in_pic_flag`,
+`sh_picture_header_in_slice_header_flag`, or a `PH_NUT` unit), and
+`NalCodec::starts_access_unit` is the list of non-VCL units that open
+an access unit when they follow a VCL unit (H.264 §7.4.1.2.3, H.265
+§7.4.2.4.4, H.266 §7.4.2.4.3). `AccessUnitTracker` and
+`access_unit_ranges` combine the two. On every H.264 and H.265 fixture
+of this crate and on the 56 single-layer H.266 conformance streams
+(1807 access units) they cut exactly where the stream parsers do; the
+H.264 test is the one for streams without arbitrary slice order or
+redundant pictures, which need the field comparison of §7.4.1.2.4
+(`H264Parser`).
 
 ## Bit-IO descriptors
 
@@ -216,7 +246,25 @@ except where a parsed record is returned.
 | Display order | `h264::poc` (incl. MMCO 5 via `SliceHeader::has_mmco5`), `hevc::dpb`, `h266::poc` |
 | First bytes of a payload without a copy | `nal::rbsp_head`, `nal::RbspBytes`, `nal::sei_payload_types` |
 | MPEG-2 picture kind, field pictures, repeat flags | `mpeg2::parse_picture` → `Mpeg2Picture` (`is_b_picture`, `is_completed_by`, `top_field_first`, `display_periods`) |
-| MPEG-4 Part 2 VOP kind and configuration prefix | `mpeg4part2::{vop_coding_type, configuration_headers, has_video_object_layer}` |
+| MPEG-4 Part 2 VOP kind and configuration prefix | `mpeg4part2::{vop_coding_type, configuration_headers, headers_before_first_vop, has_video_object_layer}` |
+| MPEG-4 Part 2 size, time base, pixel aspect, B-VOPs, interlace | `mpeg4part2::find_video_object_layer` → `Mpeg4VideoObjectLayer` (through `obmc_disable`); `profile_and_level_indication` |
+| An elementary stream cut into pictures, headers with the picture they precede | `mpeg2::split_pictures`, `mpeg4part2::split_vops` |
+| Picture / access unit boundaries when the slice header cannot be read | `nal::NalCodec::{starts_picture, starts_access_unit}`, `nal::AccessUnitTracker`, `nal::access_unit_ranges` |
+| The whole NAL units of a damaged length-prefixed sample | `nal::walk_length_prefixed`, `nal::length_prefixed` |
+| Display order of an H.265 stream with SCC / multilayer / 3D extensions | `HevcParser::with_extension_sequences` (head-only slice headers into `hevc::dpb`), or by hand: `hevc::parse_sps_nal_general` / `parse_pps_nal_general`, `hevc::slice::parse_slice_segment_header_head`, `hevc::slice::peek_slice_pic_order_cnt_lsb` |
+| JPEG size, precision, components and sampling | `jpeg::find_frame_header` → `JpegFrameHeader` (`chroma_subsampling`, `component_size`, `is_progressive` …); `jpeg::segments` |
+| AV1 sequence header OBU of a temporal unit, as bytes | `av1::find_sequence_header_obu` → `Av1Obu` (`obu`, `payload`); `av1::obu_units`, `av1::find_obu` |
+| `av1C` record | `av1::av1c::write_av1c`, `Av1CodecConfigurationRecord` (every operating point, decoder model and timing accepted) |
+
+H.265 sequences with extensions: the complete parsers refuse an SPS or
+PPS that carries an SCC, multilayer or 3D extension, since a record
+without those payloads cannot fill a hardware parameter buffer. The
+payloads are the last thing in the RBSP, and the slice header needs
+nothing from them up to `slice_temporal_mvp_enabled_flag`, which is as
+far as picture order count and reference picture set derivation read.
+The general-syntax entry points stop there. Checked on the 15 JCT-VC
+SCC conformance streams (order counts as `ffmpeg -bsf:v trace_headers`
+prints them) and on the base layer of 77 MV-HEVC / SHVC streams.
 
 Measured cost (Apple M5 Max, release build, best of five runs): reading a
 parameter-set id 9–29 ns (the H.265 SPS id, behind
@@ -229,10 +277,19 @@ stream, SPS parse included; H.266 VUI 9 ns; `vvcC` parse and walk of
 four units 14 ns; the recovery-point walk of a 682-byte SEI unit 166 ns
 (the allocating SEI parser: 394 ns); `mpeg2::parse_picture` 8 ns for a
 1 kB unit (the allocating start-code scan of it: 400 ns).
+`mpeg2::split_pictures` / `mpeg4part2::split_vops` scan 3.7 GiB/s
+(1.7 GiB/s over all-zero bytes); `peek_slice_pic_order_cnt_lsb` 20 ns
+and the H.265 slice header head 124 ns on 47-byte slices (the complete
+header: 164 ns), 18 ns and 570 ns on a 4 MiB slice (the complete
+header, which unescapes the whole unit: 2 ms); `starts_picture` plus
+`starts_access_unit` 1.3 ns, `AccessUnitTracker::push` 2.2 ns;
+`walk_length_prefixed` 5 ns per unit (0.7 ns lazy);
+`jpeg::find_frame_header` 24 ns; `mpeg4part2::find_video_object_layer`
+30 ns; `av1::find_sequence_header_obu` 7 ns, `write_av1c` 62 ns.
 
 ## Fuzzing
 
-`fuzz/` holds four `cargo fuzz` panic-hardening targets. Because this
+`fuzz/` holds five `cargo fuzz` panic-hardening targets. Because this
 crate parses attacker-controlled bitstream bytes to populate GPU
 parameter buffers, every entry point must return `Ok` / `Err` — never
 panic, overflow, slice out of bounds, or loop unboundedly — on *any*
@@ -260,6 +317,15 @@ input.
   on `sps_log2_min_luma_coding_block_size_minus2` in the H.266 SPS
   parser, and a slice whose PPS was re-sent between its PH unit and
   itself resolving to an SPS that was never sent.
+- `framing` — the framing helpers: the tolerant length-prefixed walk
+  against the strict split (units inside the input, every consumed
+  byte accounted for), access unit ranges and MPEG-2 / MPEG-4 Part 2
+  picture units tiling their input, the Video Object Layer head, the
+  JPEG segment walk and frame header ranges, AV1 OBU units and the
+  `av1C` write → parse round trip, and the H.265 general-syntax
+  parameter sets, slice header head and order count peek against the
+  complete parsers. 1.7 million runs from the crate's fixtures without
+  a finding.
 - `parsers` — drives the per-codec header parsers (H.264 incl. SEI,
   HEVC, H.266 incl. APS + SEI, MPEG-2, VC-1, VP8, VP9, AV1 metadata,
   framing converters) at multiple input-derived byte offsets, feeds

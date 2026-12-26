@@ -21,7 +21,11 @@
 //!   picture order count ([`h266::poc`]) and the `vvcC` record
 //!   ([`h266::vvcc`]).
 //! - [`av1`] — leb128 reader/writer, OBU walker + emitter, sequence
-//!   header and key-frame OBU parsing.
+//!   header and key-frame OBU parsing, the `av1C` record
+//!   ([`av1::av1c`]).
+//! - [`mpeg2`], [`mpeg4part2`] — start codes, headers, and elementary
+//!   streams cut into one unit per picture.
+//! - [`jpeg`] — marker segments and the frame header.
 //!
 //! There is no shared cross-codec abstraction in v0 — each module
 //! exposes its own `parse_*` entry points and result structs. The
@@ -33,8 +37,10 @@
 //! framing helpers (the `emulation_prevention_three_byte` stripper
 //! and its inverse inserter, shared identically across H.264, HEVC
 //! and H.266) live in [`nal`], with parameter-set identification, a
-//! bounded store of raw parameter sets ([`nal::ParameterSetStore`]) and
-//! allocation-free RBSP / SEI walkers.
+//! bounded store of raw parameter sets ([`nal::ParameterSetStore`]),
+//! allocation-free RBSP / SEI walkers, a tolerant length-prefixed walk
+//! ([`nal::walk_length_prefixed`]) and stateless picture / access unit
+//! boundary tests ([`nal::boundary`]).
 //!
 //! ## No `unsafe`
 //!

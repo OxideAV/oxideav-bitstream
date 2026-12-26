@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- hevc: display order for sequences whose SPS or PPS carries a screen content coding, multilayer or 3D extension, which the complete parsers refuse. `hevc::parse_sps_nal_general` / `hevc::parse_pps_nal_general` read the general syntax and the range extension and leave the other extension payloads — the last thing in the RBSP — unread. `hevc::slice::parse_slice_segment_header_head` reads a slice segment header through `slice_temporal_mvp_enabled_flag` (order count, short-term RPS, long-term pictures), which is all `HevcDpb::begin_picture` takes; the result has the new `SliceSegmentHeader::head_only` set. `hevc::slice::peek_slice_pic_order_cnt_lsb` reads only the order count, from at most 24 bytes and without allocating. `HevcParser::with_extension_sequences(true)` keeps such parameter sets and reports their slices with head-only headers; it is off by default and changes nothing for other streams. Checked against the 15 JCT-VC SCC conformance streams and the base layer of 77 MV-HEVC / SHVC streams when the workspace docs are present.
+- `nal::NalCodec::starts_picture` / `starts_access_unit` / `is_access_unit_delimiter`: stateless picture and access unit boundary tests (the first bit of the slice header — `first_mb_in_slice` equal to 0, `first_slice_segment_in_pic_flag`, `sh_picture_header_in_slice_header_flag` or a `PH_NUT` unit — and the non-VCL units of H.264 §7.4.1.2.3, H.265 §7.4.2.4.4, H.266 §7.4.2.4.3). `nal::AccessUnitTracker` and `nal::access_unit_ranges` cut a run of NAL units into access units with them, no parameter set read.
+- `nal::walk_length_prefixed` and the lazy `nal::length_prefixed`: a length-prefixed walk that returns the NAL units lying whole in the buffer, the bytes they take and a typed `nal::LengthPrefixError` (`LengthSize`, `TruncatedPrefix`, `Overrun`) for the prefix it stopped at. `split_length_prefixed` is built on it.
+- `jpeg`: `segments` (marker segments from `SOI` to the first scan), `parse_frame_header` / `find_frame_header` (`SOFn`: process, precision, size, components with sampling factors and table selectors, checked against T.81 §B.2.2), `JpegFrameHeader::{chroma_subsampling, component_size, is_baseline, is_sequential_dct, is_progressive, is_lossless, is_differential, is_arithmetic}`.
+- `mpeg2::split_pictures`, `mpeg4part2::split_vops`: an elementary stream cut into one unit per picture, each with the sequence / GOP / VOS / VO / VOL / GOV headers that precede it.
+- `mpeg4part2::headers_before_first_vop`, `profile_and_level_indication`, and `parse_video_object_layer` / `find_video_object_layer` → `Mpeg4VideoObjectLayer`: the Video Object Layer header through `obmc_disable` (object type, verid, pixel aspect ratio, `chroma_format`, `low_delay`, shape, `vop_time_increment_resolution`, `fixed_vop_time_increment`, width, height, `interlaced`), marker bits checked.
+- `av1::obu_units`, `av1::find_obu`, `av1::find_sequence_header_obu` → `Av1Obu`: the OBUs of a temporal unit with their offset and whole bytes next to the payload.
+- `av1::av1c`: `Av1CodecConfigurationRecord` (parse, write, `from_sequence_header`, `from_sequence_header_obu`) and `write_av1c`, through the unrestricted sequence header parser — streams with several operating points, a decoder model or timing info get their record.
+- fuzz: a `framing` target for all of the above.
+
+### Changed
+
+- hevc: an error met after a slice segment header has run past the end of its NAL unit is reported as `UnexpectedEnd` whatever the zero bits read there looked like (it could be `InvalidData`), so a caller that parses the head of a large slice first can tell "give me more bytes" from "malformed".
+
 ## [0.0.6](https://github.com/OxideAV/oxideav-bitstream/compare/v0.0.5...v0.0.6) - 2026-12-26
 
 ### Other
