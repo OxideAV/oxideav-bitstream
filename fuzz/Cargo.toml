@@ -56,3 +56,9 @@ name = "bridge"
 path = "fuzz_targets/bridge.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "framing"
+path = "fuzz_targets/framing.rs"
+test = false
+doc = false
