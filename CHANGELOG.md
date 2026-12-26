@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/OxideAV/oxideav-bitstream/compare/v0.0.6...v0.0.7) - 2026-12-26
+
+### Other
+
+- README, CHANGELOG, crate docs: framing helpers and their measured cost
+- framing target for the bridge framing helpers
+- bridge framing helpers on real streams
+- OBU units with their own bytes, av1C record
+- mpeg2 / mpeg4part2: elementary streams cut into pictures, VOL head
+- marker segment walk and frame header (SOFn) reader
+- stateless picture / access unit starts, tolerant length-prefixed walk
+- order counts for sequences with SCC / multilayer / 3D extensions
+
 ### Added
 
 - hevc: display order for sequences whose SPS or PPS carries a screen content coding, multilayer or 3D extension, which the complete parsers refuse. `hevc::parse_sps_nal_general` / `hevc::parse_pps_nal_general` read the general syntax and the range extension and leave the other extension payloads — the last thing in the RBSP — unread. `hevc::slice::parse_slice_segment_header_head` reads a slice segment header through `slice_temporal_mvp_enabled_flag` (order count, short-term RPS, long-term pictures), which is all `HevcDpb::begin_picture` takes; the result has the new `SliceSegmentHeader::head_only` set. `hevc::slice::peek_slice_pic_order_cnt_lsb` reads only the order count, from at most 24 bytes and without allocating. `HevcParser::with_extension_sequences(true)` keeps such parameter sets and reports their slices with head-only headers; it is off by default and changes nothing for other streams. Checked against the 15 JCT-VC SCC conformance streams and the base layer of 77 MV-HEVC / SHVC streams when the workspace docs are present.
