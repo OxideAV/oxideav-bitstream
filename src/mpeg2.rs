@@ -526,6 +526,150 @@ pub fn parse_picture(unit: &[u8]) -> Result<Option<Mpeg2Picture>, BitstreamError
     Ok(Some(picture))
 }
 
+/// Cut a start-code elementary stream into one unit per picture. A
+/// unit starts at a picture start code (`is_picture`), or earlier at
+/// the first header (`is_header`) met since the previous picture; the
+/// first unit starts at offset 0. Shared with
+/// [`crate::mpeg4part2::split_vops`].
+pub(crate) fn split_units(
+    buf: &[u8],
+    is_picture: impl Fn(u8) -> bool,
+    is_header: impl Fn(u8) -> bool,
+) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    // Start of the unit in progress, once it holds a picture.
+    let mut unit: Option<usize> = None;
+    let mut header: Option<usize> = None;
+    for (code, at) in start_codes(buf) {
+        let code_start = at - 4;
+        if is_picture(code) {
+            if let Some(start) = unit {
+                let next = header.take().unwrap_or(code_start);
+                out.push(&buf[start..next]);
+                unit = Some(next);
+            } else {
+                unit = Some(0);
+            }
+        } else if unit.is_some() && header.is_none() && is_header(code) {
+            header = Some(code_start);
+        }
+    }
+    match unit {
+        Some(start) => out.push(&buf[start..]),
+        None if !buf.is_empty() => out.push(buf),
+        None => {}
+    }
+    out
+}
+
+/// Split an elementary stream buffer into one unit per coded picture
+/// (§6.2: `picture_start_code` opens `picture_header()`; a field
+/// picture is a picture, so a frame coded as two fields is two units —
+/// see [`Mpeg2Picture::is_completed_by`]).
+///
+/// The units cover the buffer without gaps or overlap. Each picture
+/// takes the headers that precede it: a `sequence_header_code` or
+/// `group_start_code` met after a picture opens the unit of the *next*
+/// one, with the extensions and user data that follow it (§6.2.2:
+/// `sequence_header()` and `group_of_pictures_header()` come before
+/// the picture they apply to), and everything before the first picture
+/// belongs to the first unit. A `sequence_end_code` stays with the
+/// picture it follows. A buffer without a picture start code is one
+/// unit; an empty buffer is none.
+///
+/// One pass over the buffer, no copy. Feed whole pictures: a buffer
+/// that ends mid-picture yields that partial picture as its last unit.
+pub fn split_pictures(buf: &[u8]) -> Vec<&[u8]> {
+    split_units(
+        buf,
+        |code| code == START_CODE_PICTURE,
+        |code| {
+            matches!(
+                code,
+                START_CODE_SEQUENCE_HEADER | START_CODE_GROUP_OF_PICTURES
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    const SEQ: &[u8] = &[0, 0, 1, 0xB3, 0x12, 0x34, 0x56];
+    const EXT: &[u8] = &[0, 0, 1, 0xB5, 0x14, 0x8A];
+    const GOP: &[u8] = &[0, 0, 1, 0xB8, 0x00, 0x08];
+    const PIC: &[u8] = &[0, 0, 1, 0x00, 0x00, 0x0F, 0xFF, 0xF8];
+    const SLICE: &[u8] = &[0, 0, 1, 0x01, 0xAA, 0xBB];
+    const USER: &[u8] = &[0, 0, 1, 0xB2, b'h', b'i'];
+    const END: &[u8] = &[0, 0, 1, 0xB7];
+
+    #[test]
+    fn one_unit_per_picture_with_its_headers() {
+        let first = [SEQ, EXT, GOP, PIC, EXT, SLICE, SLICE].concat();
+        let second = [PIC, EXT, SLICE].concat();
+        let third = [SEQ, EXT, USER, GOP, USER, PIC, SLICE, END].concat();
+        let fourth = [GOP, PIC, SLICE].concat();
+        let stream = [&first[..], &second, &third, &fourth].concat();
+        assert_eq!(
+            split_pictures(&stream),
+            [&first[..], &second, &third, &fourth]
+        );
+        for unit in split_pictures(&stream) {
+            assert!(parse_picture(unit).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn edges() {
+        assert!(split_pictures(&[]).is_empty());
+        // No picture: one unit, whatever it is.
+        let headers = [SEQ, EXT, GOP].concat();
+        assert_eq!(split_pictures(&headers), [&headers[..]]);
+        assert_eq!(split_pictures(&[0, 0]), [&[0u8, 0][..]]);
+        assert_eq!(split_pictures(&[0xFF; 9]), [&[0xFF; 9][..]]);
+        // Leading bytes ride on the first unit; a lone picture is whole.
+        let junk = [&[0xDE, 0xAD][..], PIC, SLICE].concat();
+        assert_eq!(split_pictures(&junk), [&junk[..]]);
+        // A start code cut off at the end is not one.
+        let cut = [PIC, SLICE, &[0, 0, 1][..]].concat();
+        assert_eq!(split_pictures(&cut), [&cut[..]]);
+        // Back-to-back picture start codes.
+        let bare = [&PIC[..4], &PIC[..4], &PIC[..4]].concat();
+        assert_eq!(split_pictures(&bare).len(), 3);
+    }
+
+    #[test]
+    fn units_tile_any_buffer() {
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..3000 {
+            let mut buf = Vec::new();
+            for _ in 0..40 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                match seed % 7 {
+                    0 => buf.extend_from_slice(&[0, 0, 1]),
+                    1 => buf.push(0),
+                    2 => buf.push(0xB3),
+                    3 => buf.push(0xB8),
+                    4 => buf.push(1),
+                    _ => buf.push((seed >> 8) as u8),
+                }
+            }
+            let units = split_pictures(&buf);
+            assert_eq!(units.concat(), buf);
+            assert!(units.iter().all(|u| !u.is_empty()));
+            let pictures = start_codes(&buf).filter(|&(c, _)| c == 0).count();
+            assert_eq!(units.len(), pictures.max(1));
+            // Every unit but the first holds exactly one picture.
+            for unit in &units[1..] {
+                assert_eq!(start_codes(unit).filter(|&(c, _)| c == 0).count(), 1);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
