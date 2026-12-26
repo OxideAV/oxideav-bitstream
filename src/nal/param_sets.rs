@@ -162,8 +162,9 @@ impl NalCodec {
     ///   whose length depends on `sps_max_sub_layers_minus1` and the
     ///   sub-layer presence flags; PPS §7.3.2.3.1 —
     ///   `pps_pic_parameter_set_id` ue(v), `pps_seq_parameter_set_id`
-    ///   ue(v). The SPS reading is that of the base layer
-    ///   (`nuh_layer_id` 0).
+    ///   ue(v). In a layer above the base layer the SPS may be the
+    ///   short multilayer form (§F.7.3.2.2.1, `MultiLayerExtSpsFlag`),
+    ///   whose id follows its first seven bits.
     /// * H.266 VPS §7.3.2.3 / SPS §7.3.2.4 — the id is the first u(4);
     ///   PPS §7.3.2.5 — `pps_pic_parameter_set_id` u(6),
     ///   `pps_seq_parameter_set_id` u(4).
@@ -207,22 +208,27 @@ impl NalCodec {
             (NalCodec::Hevc, ParameterSetKind::Sps) => {
                 r.skip(4); // sps_video_parameter_set_id
                 let max_sub_layers_minus1 = r.u(3);
-                r.skip(1); // sps_temporal_id_nesting_flag
-                // profile_tier_level( 1, sps_max_sub_layers_minus1 ):
-                // 88 bits of general profile, general_level_idc.
-                r.skip(96);
-                let mut sub_layer_bits = 0;
-                for _ in 0..max_sub_layers_minus1 {
-                    // sub_layer_profile_present_flag: 88 bits follow;
-                    // sub_layer_level_present_flag: 8.
-                    sub_layer_bits += 88 * r.u(1) as usize;
-                    sub_layer_bits += 8 * r.u(1) as usize;
+                // §F.7.3.2.2.1: in a layer above the base layer the
+                // three bits are sps_ext_or_max_sub_layers_minus1, and
+                // 7 (MultiLayerExtSpsFlag) means the id comes next.
+                if layer_id == 0 || max_sub_layers_minus1 != 7 {
+                    r.skip(1); // sps_temporal_id_nesting_flag
+                    // profile_tier_level( 1, sps_max_sub_layers_minus1 ):
+                    // 88 bits of general profile, general_level_idc.
+                    r.skip(96);
+                    let mut sub_layer_bits = 0;
+                    for _ in 0..max_sub_layers_minus1 {
+                        // sub_layer_profile_present_flag: 88 bits
+                        // follow; sub_layer_level_present_flag: 8.
+                        sub_layer_bits += 88 * r.u(1) as usize;
+                        sub_layer_bits += 8 * r.u(1) as usize;
+                    }
+                    if max_sub_layers_minus1 > 0 {
+                        // reserved_zero_2bits up to eight sub-layers.
+                        r.skip(2 * (8 - max_sub_layers_minus1 as usize));
+                    }
+                    r.skip(sub_layer_bits);
                 }
-                if max_sub_layers_minus1 > 0 {
-                    // reserved_zero_2bits up to eight sub-layers.
-                    r.skip(2 * (8 - max_sub_layers_minus1 as usize));
-                }
-                r.skip(sub_layer_bits);
                 r.ue_strict()?
             }
             (NalCodec::Vvc, ParameterSetKind::Pps) => {
@@ -637,6 +643,14 @@ mod tests {
             store.file(&hevc_sps(0, &[], 0)),
             Ok(Filed::Added(_))
         ));
+        // The short multilayer SPS (§F.7.3.2.2.1): VPS id, 7, then the
+        // id — ue(5) here — with no profile_tier_level().
+        let short = [33 << 1, 2 << 3 | 1, 0b0000_1110, 0b0110_1000];
+        assert!(matches!(
+            store.file(&short),
+            Ok(Filed::OtherLayer(s)) if s.id == 5 && s.layer_id == 2
+        ));
+        assert_eq!(store.len(ParameterSetKind::Sps), 1);
         let mut vvc = ParameterSetStore::new(NalCodec::Vvc);
         assert!(matches!(
             vvc.file(&[3, 15 << 3 | 1, 0x10]),
