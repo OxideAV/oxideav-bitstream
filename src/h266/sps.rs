@@ -724,6 +724,77 @@ impl VvcSps {
     pub fn pic_height_in_ctbs(&self) -> u64 {
         (self.sps_pic_height_max_in_luma_samples as u64).div_ceil(self.ctb_size_y() as u64)
     }
+
+    /// `NumExtraPhBits` (§7.4.3.4, equation 41): the number of
+    /// `ph_extra_bit[i]` in every picture header that refers to this
+    /// SPS.
+    pub fn num_extra_ph_bits(&self) -> u32 {
+        self.sps_extra_ph_bit_present_flags
+            .iter()
+            .filter(|&&f| f != 0)
+            .count() as u32
+    }
+
+    /// `(SubWidthC, SubHeightC)` of `sps_chroma_format_idc` (§6.2,
+    /// Table 2).
+    pub fn chroma_subsampling(&self) -> (u32, u32) {
+        match self.sps_chroma_format_idc {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        }
+    }
+
+    /// Largest picture width less the conformance cropping window
+    /// (§7.4.3.4: the window spans `SubWidthC * sps_conf_win_left_offset`
+    /// to `sps_pic_width_max_in_luma_samples - ( SubWidthC *
+    /// sps_conf_win_right_offset + 1 )`). `None` when the offsets
+    /// exceed the picture.
+    pub fn cropped_width(&self) -> Option<u32> {
+        let (l, r, _, _) = self.sps_conf_win_offsets.unwrap_or_default();
+        crop(
+            self.sps_pic_width_max_in_luma_samples,
+            l,
+            r,
+            self.chroma_subsampling().0,
+        )
+    }
+
+    /// Largest picture height less the conformance cropping window; see
+    /// [`VvcSps::cropped_width`].
+    pub fn cropped_height(&self) -> Option<u32> {
+        let (_, _, t, b) = self.sps_conf_win_offsets.unwrap_or_default();
+        crop(
+            self.sps_pic_height_max_in_luma_samples,
+            t,
+            b,
+            self.chroma_subsampling().1,
+        )
+    }
+
+    /// `dpb_max_num_reorder_pics` of the highest sublayer the SPS
+    /// states (§7.4.5); `None` when the SPS has no `dpb_parameters()`
+    /// (they are in the VPS then).
+    pub fn max_num_reorder_pics(&self) -> Option<u32> {
+        self.dpb_parameters
+            .as_ref()
+            .and_then(|d| d.entries.last())
+            .map(|e| e.dpb_max_num_reorder_pics)
+    }
+
+    /// The `vui_parameters()` of the SPS (ITU-T H.274 §7.2), parsed
+    /// from [`VvcSps::vui_payload`]. `None` when the SPS has none.
+    pub fn vui(&self) -> Option<Result<super::vui::VvcVui, BitstreamError>> {
+        self.vui_payload
+            .as_deref()
+            .map(super::vui::parse_vui_payload)
+    }
+}
+
+/// `size - unit * (a + b)`, `None` on overflow or when nothing is left.
+fn crop(size: u32, a: u32, b: u32, unit: u32) -> Option<u32> {
+    let cut = a.checked_add(b)?.checked_mul(unit)?;
+    size.checked_sub(cut).filter(|&v| v > 0)
 }
 
 // ─────────────────────────── parse_sps ───────────────────────────────────────
@@ -963,6 +1034,7 @@ pub fn parse_sps(nal_body: &[u8]) -> Result<VvcSps, BitstreamError> {
         long_term_ref_pics: s.sps_long_term_ref_pics_flag != 0,
         inter_layer_prediction: s.sps_inter_layer_prediction_enabled_flag != 0,
         in_sps_list: true,
+        weighted_prediction: s.sps_weighted_pred_flag != 0 || s.sps_weighted_bipred_flag != 0,
     };
     let num_lists = if s.sps_rpl1_same_as_rpl0_flag != 0 {
         1
@@ -1444,6 +1516,7 @@ pub fn write_sps(s: &VvcSps) -> Result<Vec<u8>, BitstreamError> {
         long_term_ref_pics: s.sps_long_term_ref_pics_flag != 0,
         inter_layer_prediction: s.sps_inter_layer_prediction_enabled_flag != 0,
         in_sps_list: true,
+        weighted_prediction: s.sps_weighted_pred_flag != 0 || s.sps_weighted_bipred_flag != 0,
     };
     let num_lists = if s.sps_rpl1_same_as_rpl0_flag != 0 {
         1

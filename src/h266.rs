@@ -49,7 +49,11 @@ use crate::BitstreamError;
 use crate::bit_reader::BitReader;
 
 pub mod aps;
+pub mod poc;
 pub mod sei;
+pub mod stream;
+pub mod vui;
+pub mod vvcc;
 
 // ─────────────────────────── NAL unit types (Table 5) ───────────────────────
 
@@ -300,7 +304,7 @@ pub struct VvcProfileTierLevel {
     /// `profileTierPresentFlag = 1`.
     pub gci_present_flag: bool,
     /// The raw `general_constraints_info()` content bits following
-    /// `gci_present_flag`, in coded order (69 fixed fields +
+    /// `gci_present_flag`, in coded order (71 bits of fixed fields +
     /// `gci_num_additional_bits` u(8) + the additional/reserved run;
     /// empty when `gci_present_flag = 0`). Retained verbatim so
     /// [`write_profile_tier_level`] can reproduce the structure
@@ -391,6 +395,13 @@ pub fn parse_profile_tier_level(
     })
 }
 
+/// Bits of `general_constraints_info()` (7.3.3.2) between
+/// `gci_present_flag` and `gci_num_additional_bits`: the general (3),
+/// picture format (6), NAL unit type (10), partitioning (6), CTU and
+/// block partitioning (5), intra (6), inter (16), transform /
+/// quantization / residual (13) and loop filter (6) constraint fields.
+const GCI_FIXED_BITS: u32 = 71;
+
 /// Walk 7.3.3.2 `general_constraints_info()` consuming bits until the
 /// structure's terminating `gci_alignment_zero_bit` byte-aligns the
 /// reader. Returns `(gci_present_flag, raw content bits)` — the
@@ -411,9 +422,9 @@ fn walk_general_constraints_info(
         v
     };
     if gci_present_flag {
-        // 71 single-bit / multi-bit fields up to and including
-        // `gci_no_virtual_boundaries_constraint_flag`, then 8 bits of
-        // `gci_num_additional_bits`:
+        // The fixed fields up to and including
+        // `gci_no_virtual_boundaries_constraint_flag` (7.3.3.2), then
+        // 8 bits of `gci_num_additional_bits`:
         //
         // /* general */                3 × u(1)                 = 3
         // /* picture format */         u(4) + u(2)              = 6
@@ -421,14 +432,14 @@ fn walk_general_constraints_info(
         // /* tile/slice/subpic */      6 × u(1)                 = 6
         // /* CTU and block part. */    u(2) + 3 × u(1)          = 5
         // /* intra */                  6 × u(1)                 = 6
-        // /* inter */                 14 × u(1)                 = 14
+        // /* inter */                 16 × u(1)                 = 16
         // /* transform/quant/resid */ 13 × u(1)                 = 13
         // /* loop filter */            6 × u(1)                 = 6
         //                              ---
-        //                              69 bits to here
+        //                              71 bits to here
         // plus gci_num_additional_bits u(8)                     = 8
-        // total fixed prefix                                    = 77 bits
-        take(r, 69, &mut bits);
+        // total fixed prefix                                    = 79 bits
+        take(r, GCI_FIXED_BITS, &mut bits);
         let gci_num_additional_bits = take(r, 8, &mut bits);
         let num_additional_bits_used = if gci_num_additional_bits > 5 {
             // 6 named "additional" bits.
@@ -494,7 +505,7 @@ pub fn write_profile_tier_level(
         // content bits + gci_alignment_zero_bit run.
         w.write_bit(u32::from(ptl.gci_present_flag));
         if ptl.gci_present_flag {
-            if ptl.gci_bits.len() < 77 {
+            if ptl.gci_bits.len() < (GCI_FIXED_BITS + 8) as usize {
                 return Err(BitstreamError::invalid(
                     "general_constraints_info content must cover the 77-bit fixed \
                      prefix (7.3.3.2)",
@@ -838,6 +849,13 @@ pub struct VvcPictureHeader {
     /// it directly without further range checks (the field is
     /// constrained per profile but those tables are out of scope).
     pub ph_recovery_poc_cnt: Option<u32>,
+    /// `ph_poc_msb_cycle_val` u(v) (7.4.3.8), `sps_poc_msb_cycle_len_minus1
+    /// + 1` bits. `Some(_)` only when the SPS sets
+    /// `sps_poc_msb_cycle_flag` and the header sets
+    /// `ph_poc_msb_cycle_present_flag`; the §8.3.1 order-count derivation
+    /// then takes `PicOrderCntMsb` from it. `None` for context-free
+    /// decodes via [`parse_picture_header`].
+    pub ph_poc_msb_cycle_val: Option<u32>,
 }
 
 impl VvcPictureHeader {
@@ -939,6 +957,7 @@ pub fn parse_picture_header(nal_body: &[u8]) -> Result<VvcPictureHeader, Bitstre
         ph_pic_parameter_set_id,
         ph_pic_order_cnt_lsb: None,
         ph_recovery_poc_cnt: None,
+        ph_poc_msb_cycle_val: None,
     })
 }
 
@@ -957,14 +976,13 @@ pub fn parse_picture_header(nal_body: &[u8]) -> Result<VvcPictureHeader, Bitstre
 /// for GDR pictures, the `ph_recovery_poc_cnt` ue(v) that signals when
 /// the GDR refresh completes.
 ///
-/// Parsing stops immediately after those two fields. Every later
-/// picture-header bit (the `ph_extra_bit[i]` array gated on
-/// `NumExtraPhBits`, the `sps_poc_msb_cycle_flag` block, all the ALF /
-/// LMCS / scaling-list / virtual-boundary / RPL / partition-constraint /
-/// deblocking / QP-delta sub-blocks gated on `sps_*` and `pps_*` flags)
-/// is out of scope for this round — they each carry their own
-/// SPS / PPS-driven dependency chain and would multiply the parser's
-/// surface several-fold for fields HW bridges don't read directly.
+/// Parsing continues through the `ph_extra_bit[i]` run (`NumExtraPhBits`
+/// of them, skipped) and `ph_poc_msb_cycle_val`, which is everything the
+/// §8.3.1 order-count derivation ([`poc::VvcPocState`]) takes from the
+/// header, and stops there. The later ALF / LMCS / scaling-list /
+/// virtual-boundary / RPL / partition-constraint / deblocking / QP-delta
+/// sub-blocks are not read. A header that ends before the last field
+/// read is [`BitstreamError::UnexpectedEnd`].
 ///
 /// Returns [`BitstreamError::InvalidData`] when the NAL is not
 /// [`NAL_TYPE_PH`] or when `ph_pic_parameter_set_id` exceeds the spec
@@ -987,9 +1005,25 @@ pub fn parse_picture_header_with_sps(
             NAL_TYPE_PH, header.nal_unit_type
         )));
     }
-    let rbsp = ebsp_to_rbsp(&nal_body[2..]);
-    let mut r = BitReader::new(&rbsp);
+    let (rbsp, len) = crate::nal::rbsp_head::<PH_HEAD_BYTES>(&nal_body[2..]);
+    let mut r = BitReader::new(&rbsp[..len]);
+    picture_header_structure_head(&mut r, |_| Some(sps))
+}
 
+/// Bytes of RBSP that hold every picture-header field up to
+/// `ph_poc_msb_cycle_val`: at most 5 flag bits, `ph_pic_parameter_set_id`
+/// (13 bits for 63), `ph_pic_order_cnt_lsb` (16), `ph_recovery_poc_cnt`
+/// (63), 24 extra bits, the presence flag and a 32-bit cycle value —
+/// 155 bits, plus the slice header's leading flag.
+const PH_HEAD_BYTES: usize = 24;
+
+/// `picture_header_structure()` (7.3.2.8) from its first bit through
+/// `ph_poc_msb_cycle_val`. `sps_of` resolves `ph_pic_parameter_set_id`
+/// to the SPS the PPS refers to.
+fn picture_header_structure_head<'s>(
+    r: &mut BitReader<'_>,
+    sps_of: impl FnOnce(u8) -> Option<&'s VvcSps>,
+) -> Result<VvcPictureHeader, BitstreamError> {
     let ph_gdr_or_irap_pic_flag = r.u(1) as u8;
     let ph_non_ref_pic_flag = r.u(1) as u8;
     let ph_gdr_pic_flag = if ph_gdr_or_irap_pic_flag != 0 {
@@ -1003,19 +1037,36 @@ pub fn parse_picture_header_with_sps(
     } else {
         None
     };
-    let ph_pic_parameter_set_id_u32 = r.ue()?;
+    let ph_pic_parameter_set_id_u32 = r.ue_strict()?;
     if ph_pic_parameter_set_id_u32 > PH_PIC_PARAMETER_SET_ID_MAX as u32 {
         return Err(BitstreamError::invalid(format!(
             "ph_pic_parameter_set_id = {ph_pic_parameter_set_id_u32} > {PH_PIC_PARAMETER_SET_ID_MAX} (spec range 0..=63)"
         )));
     }
     let ph_pic_parameter_set_id = ph_pic_parameter_set_id_u32 as u8;
+    let sps = sps_of(ph_pic_parameter_set_id).ok_or_else(|| {
+        BitstreamError::invalid(format!(
+            "picture header refers to PPS {ph_pic_parameter_set_id}, whose parameter sets are missing"
+        ))
+    })?;
     let ph_pic_order_cnt_lsb = r.u(sps.poc_lsb_width());
     let ph_recovery_poc_cnt = if ph_gdr_pic_flag == Some(1) {
-        Some(r.ue()?)
+        Some(r.ue_strict()?)
     } else {
         None
     };
+    // ph_extra_bit[ i ], i < NumExtraPhBits (7.4.3.4, equation 41).
+    r.skip(sps.num_extra_ph_bits() as usize);
+    let ph_poc_msb_cycle_val = match sps.sps_poc_msb_cycle_len_minus1 {
+        // ph_poc_msb_cycle_present_flag
+        Some(len_minus1) if r.u(1) != 0 => Some(r.u((len_minus1 + 1).min(32))),
+        _ => None,
+    };
+    if r.bit_pos() > r.total_bits() {
+        return Err(BitstreamError::unexpected_end(
+            "H.266 picture header ends before ph_poc_msb_cycle_val",
+        ));
+    }
 
     Ok(VvcPictureHeader {
         ph_gdr_or_irap_pic_flag,
@@ -1026,7 +1077,80 @@ pub fn parse_picture_header_with_sps(
         ph_pic_parameter_set_id,
         ph_pic_order_cnt_lsb: Some(ph_pic_order_cnt_lsb),
         ph_recovery_poc_cnt,
+        ph_poc_msb_cycle_val,
     })
+}
+
+/// The picture header a slice NAL unit carries in its own header
+/// (7.3.7: `sh_picture_header_in_slice_header_flag`, then
+/// `picture_header_structure()`), read through `ph_poc_msb_cycle_val`.
+///
+/// `nal_body` is a VCL NAL unit (`nal_unit_type` 0..=11) with its
+/// two-byte header. `Ok(None)` when the flag is 0: the picture header
+/// then came in a preceding [`NAL_TYPE_PH`] unit. `sps_of` maps a
+/// `ph_pic_parameter_set_id` to the SPS its PPS refers to (see
+/// [`stream::VvcParser`], which does this bookkeeping).
+///
+/// Only the first few bytes of the NAL unit are examined, whatever its
+/// length.
+pub fn parse_slice_picture_header<'s>(
+    nal_body: &[u8],
+    sps_of: impl FnOnce(u8) -> Option<&'s VvcSps>,
+) -> Result<Option<VvcPictureHeader>, BitstreamError> {
+    let header = parse_nal_header(nal_body)?;
+    if !is_vcl(header.nal_unit_type) {
+        return Err(BitstreamError::invalid(format!(
+            "expected a VCL NAL unit (type 0..=11), got {}",
+            header.nal_unit_type
+        )));
+    }
+    let (rbsp, len) = crate::nal::rbsp_head::<PH_HEAD_BYTES>(&nal_body[2..]);
+    if len == 0 {
+        return Err(BitstreamError::unexpected_end("empty H.266 slice header"));
+    }
+    let mut r = BitReader::new(&rbsp[..len]);
+    if r.u(1) == 0 {
+        return Ok(None);
+    }
+    picture_header_structure_head(&mut r, sps_of).map(Some)
+}
+
+/// `ph_pic_parameter_set_id` of the picture header in `nal_body`: a
+/// [`NAL_TYPE_PH`] unit, or a slice with
+/// `sh_picture_header_in_slice_header_flag` set. `Ok(None)` for a slice
+/// without a picture header. Needs no parameter sets.
+pub fn peek_picture_header_pps_id(nal_body: &[u8]) -> Result<Option<u8>, BitstreamError> {
+    let header = parse_nal_header(nal_body)?;
+    let (rbsp, len) = crate::nal::rbsp_head::<PH_HEAD_BYTES>(&nal_body[2..]);
+    let mut r = BitReader::new(&rbsp[..len]);
+    if is_vcl(header.nal_unit_type) {
+        if len == 0 {
+            return Err(BitstreamError::unexpected_end("empty H.266 slice header"));
+        }
+        if r.u(1) == 0 {
+            return Ok(None);
+        }
+    } else if header.nal_unit_type != NAL_TYPE_PH {
+        return Err(BitstreamError::invalid(format!(
+            "NAL unit type {} holds no picture header",
+            header.nal_unit_type
+        )));
+    }
+    let gdr_or_irap = r.u(1);
+    r.skip(1); // ph_non_ref_pic_flag
+    if gdr_or_irap != 0 {
+        r.skip(1); // ph_gdr_pic_flag
+    }
+    if r.u(1) != 0 {
+        r.skip(1); // ph_intra_slice_allowed_flag
+    }
+    let id = r.ue_strict()?;
+    if id > u32::from(PH_PIC_PARAMETER_SET_ID_MAX) || r.bit_pos() > r.total_bits() {
+        return Err(BitstreamError::invalid(
+            "ph_pic_parameter_set_id out of range or truncated (7.4.3.8)",
+        ));
+    }
+    Ok(Some(id as u8))
 }
 
 // ─────────────────────────── Access unit delimiter (7.3.2.10) ────────────────
@@ -1217,7 +1341,7 @@ mod tests {
         w.write_bit(1); // ptl_frame_only_constraint_flag
         w.write_bit(0); // ptl_multilayer_enabled_flag
         w.write_bit(1); // gci_present_flag
-        for i in 0..69u32 {
+        for i in 0..71u32 {
             w.write_bit(u32::from(i % 5 == 0)); // fixed constraint fields
         }
         w.write_bits(2, 8); // gci_num_additional_bits = 2
@@ -1248,7 +1372,7 @@ mod tests {
         assert_eq!(p0.general_profile_idc, Some(1));
         assert_eq!(p0.general_level_idc, 51);
         assert!(p0.gci_present_flag);
-        assert_eq!(p0.gci_bits.len(), 69 + 8 + 2);
+        assert_eq!(p0.gci_bits.len(), 71 + 8 + 2);
         assert!(p0.gci_bits[0]); // i % 5 == 0
         assert_eq!(p0.general_sub_profile_idc, vec![0xDEAD_BEEF]);
         let p1 = &dci.profile_tier_levels[1];

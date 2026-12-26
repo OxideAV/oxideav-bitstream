@@ -524,6 +524,20 @@ pub struct VvcRplsContext {
     /// the case for the SPS-coded template lists; false only for the
     /// extra PH/SH-coded structure).
     pub in_sps_list: bool,
+    /// `sps_weighted_pred_flag || sps_weighted_bipred_flag`. Decides
+    /// how `abs_delta_poc_st` maps to `AbsDeltaPocSt` (§7.4.11,
+    /// equation 150): with weighted prediction, entries after the
+    /// first code the delta itself (which may then be 0 and has no
+    /// sign); otherwise the coded value is the delta minus 1.
+    pub weighted_prediction: bool,
+}
+
+impl VvcRplsContext {
+    /// `true` when entry `i` codes `strp_entry_sign_flag`:
+    /// `AbsDeltaPocSt[ i ] > 0` (§7.3.10, equation 150).
+    fn has_sign(&self, i: usize, abs_delta_poc_st: u32) -> bool {
+        !(self.weighted_prediction && i != 0) || abs_delta_poc_st > 0
+    }
 }
 
 /// Spec bound on `num_ref_entries` (§7.4.11): `MaxDpbSize + 13` with
@@ -550,7 +564,7 @@ pub fn parse_ref_pic_list_struct(
         1 // inferred (§7.4.11)
     };
     let mut entries = Vec::with_capacity(num_ref_entries as usize);
-    for _ in 0..num_ref_entries {
+    for i in 0..num_ref_entries as usize {
         let inter_layer = ctx.inter_layer_prediction && r.u(1) != 0;
         if inter_layer {
             entries.push(VvcRplsEntry::InterLayer { ilrp_idx: r.ue()? });
@@ -568,7 +582,7 @@ pub fn parse_ref_pic_list_struct(
                     "abs_delta_poc_st = {abs_delta_poc_st} > 2^15 - 1 (7.4.11)"
                 )));
             }
-            let strp_entry_sign_flag = if abs_delta_poc_st > 0 {
+            let strp_entry_sign_flag = if ctx.has_sign(i, abs_delta_poc_st) {
                 r.u(1) as u8
             } else {
                 0 // inferred (§7.4.11)
@@ -610,7 +624,7 @@ pub fn write_ref_pic_list_struct(
     if ctx.long_term_ref_pics && ctx.in_sps_list && num_ref_entries > 0 {
         w.write_bit(u32::from(rpls.ltrp_in_header_flag != 0));
     }
-    for e in &rpls.entries {
+    for (i, e) in rpls.entries.iter().enumerate() {
         if ctx.inter_layer_prediction {
             w.write_bit(u32::from(matches!(e, VvcRplsEntry::InterLayer { .. })));
         }
@@ -636,7 +650,7 @@ pub fn write_ref_pic_list_struct(
                     )));
                 }
                 w.write_ue(*abs_delta_poc_st)?;
-                if *abs_delta_poc_st > 0 {
+                if ctx.has_sign(i, *abs_delta_poc_st) {
                     w.write_bit(u32::from(*strp_entry_sign_flag != 0));
                 }
             }
@@ -667,4 +681,57 @@ pub fn write_ref_pic_list_struct(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits(spec: &str) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        for c in spec.chars().filter(|c| matches!(c, '0' | '1')) {
+            w.write_bit(u32::from(c == '1'));
+        }
+        w.align_to_byte();
+        w.finish()
+    }
+
+    /// §7.3.10 with equation 150: without weighted prediction every
+    /// short-term entry has a sign flag, a coded 0 included
+    /// (`AbsDeltaPocSt` is the coded value plus 1); with it, entries
+    /// after the first code the delta itself and a 0 has no sign.
+    #[test]
+    fn short_term_sign_follows_abs_delta_poc_st_variable() {
+        // num_ref_entries 3; entries (0, sign 1), (0, sign 0), (ue 1, sign 1).
+        let plain = bits("00100 1 1 1 0 010 1");
+        let ctx = VvcRplsContext::default();
+        let mut r = BitReader::new(&plain);
+        let rpls = parse_ref_pic_list_struct(&mut r, &ctx, 8).unwrap();
+        assert_eq!(r.bit_pos(), 13);
+        let st = |abs_delta_poc_st, strp_entry_sign_flag| VvcRplsEntry::ShortTerm {
+            abs_delta_poc_st,
+            strp_entry_sign_flag,
+        };
+        assert_eq!(rpls.entries, [st(0, 1), st(0, 0), st(1, 1)]);
+        let mut w = BitWriter::new();
+        write_ref_pic_list_struct(&mut w, &rpls, &ctx, 8).unwrap();
+        w.align_to_byte();
+        assert_eq!(w.finish(), plain);
+
+        // Weighted prediction: (0, sign 1), then 0 without a sign, then
+        // (ue 1, sign 1).
+        let weighted = bits("00100 1 1 1 010 1");
+        let ctx = VvcRplsContext {
+            weighted_prediction: true,
+            ..VvcRplsContext::default()
+        };
+        let mut r = BitReader::new(&weighted);
+        let rpls = parse_ref_pic_list_struct(&mut r, &ctx, 8).unwrap();
+        assert_eq!(r.bit_pos(), 12);
+        assert_eq!(rpls.entries, [st(0, 1), st(0, 0), st(1, 1)]);
+        let mut w = BitWriter::new();
+        write_ref_pic_list_struct(&mut w, &rpls, &ctx, 8).unwrap();
+        w.align_to_byte();
+        assert_eq!(w.finish(), weighted);
+    }
 }
