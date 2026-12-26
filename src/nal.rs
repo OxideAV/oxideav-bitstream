@@ -164,6 +164,15 @@ pub fn rbsp_offset_to_ebsp(ebsp: &[u8], rbsp_offset: usize) -> usize {
 
 use crate::BitstreamError;
 
+pub mod param_sets;
+pub mod scan;
+
+pub use param_sets::{
+    DEFAULT_MAX_PARAMETER_SET_LEN, Filed, NalCodec, ParameterSetKind, ParameterSetRef,
+    ParameterSetStore,
+};
+pub use scan::{RbspBytes, SeiPayloadTypes, rbsp_head, sei_payload_types};
+
 /// Split a length-prefixed stream into NAL-unit body slices.
 ///
 /// `length_size` is the prefix width in bytes (1..=4). Every declared

@@ -250,6 +250,25 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// [`BitReader::ue`] for parsers that must tell a truncated
+    /// header from a coded 0: `ue` reads the bits past the end as a
+    /// stop bit, this reports [`BitstreamError::UnexpectedEnd`] when
+    /// the code word starts at or runs past the end of the buffer.
+    pub(crate) fn ue_strict(&mut self) -> Result<u32, BitstreamError> {
+        if self.at_end() {
+            return Err(BitstreamError::unexpected_end(
+                "ue(v) starts past the end of the data",
+            ));
+        }
+        let v = self.ue()?;
+        if self.bit_pos > self.total_bits() {
+            return Err(BitstreamError::unexpected_end(
+                "ue(v) runs past the end of the data",
+            ));
+        }
+        Ok(v)
+    }
+
     /// Signed Exp-Golomb (`se(v)`). H.264 9.1.1 / H.265 9.2.2.
     pub fn se(&mut self) -> Result<i32, BitstreamError> {
         let code = self.ue()?;
