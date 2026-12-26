@@ -58,6 +58,7 @@ pub mod h264;
 pub mod h266;
 pub mod hevc;
 pub mod ivf;
+pub mod jpeg;
 pub mod mpeg2;
 pub mod mpeg4part2;
 pub mod nal;
