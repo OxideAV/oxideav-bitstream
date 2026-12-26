@@ -52,6 +52,7 @@ pub const FRAME_TYPE_INTER: u8 = 1;
 pub const FRAME_TYPE_INTRA_ONLY: u8 = 2;
 pub const FRAME_TYPE_SWITCH: u8 = 3;
 
+pub mod av1c;
 pub mod frame;
 pub mod sequence;
 mod tables;
@@ -202,6 +203,73 @@ pub fn iter_obus(bytes: &[u8]) -> impl Iterator<Item = Result<(ObuHeader, &[u8])
             }
         }
     })
+}
+
+/// One OBU of a low-overhead bitstream format buffer, as
+/// [`obu_units`] hands them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Av1Obu<'a> {
+    pub header: ObuHeader,
+    /// Offset of the OBU header in the buffer.
+    pub offset: usize,
+    /// The whole OBU: header, extension byte, `obu_size` and payload —
+    /// what an `av1C` record's `configOBUs` holds.
+    pub obu: &'a [u8],
+    /// The payload alone.
+    pub payload: &'a [u8],
+}
+
+/// Iterate the OBUs of a low-overhead bitstream format buffer (§5.2)
+/// like [`iter_obus`], keeping each OBU's own bytes and offset next to
+/// its payload. The first OBU that cannot be read (forbidden bit, no
+/// `obu_size` field, a size past the buffer) yields one error and ends
+/// the walk; nothing is allocated.
+pub fn obu_units(bytes: &[u8]) -> impl Iterator<Item = Result<Av1Obu<'_>, BitstreamError>> {
+    let mut at = 0usize;
+    let mut failed = false;
+    std::iter::from_fn(move || {
+        if failed || at >= bytes.len() {
+            return None;
+        }
+        match read_obu(bytes, at) {
+            Ok((header, start, end, next)) => {
+                let offset = at;
+                at = next;
+                Some(Ok(Av1Obu {
+                    header,
+                    offset,
+                    obu: &bytes[offset..end],
+                    payload: &bytes[start..end],
+                }))
+            }
+            Err(e) => {
+                failed = true;
+                Some(Err(e))
+            }
+        }
+    })
+}
+
+/// The first OBU of type `obu_type` in a low-overhead bitstream format
+/// buffer (a temporal unit, a sample, `configOBUs`). `Ok(None)` when
+/// the buffer holds none; an error when an OBU before it cannot be
+/// read — the walk cannot go on past it.
+pub fn find_obu(bytes: &[u8], obu_type: u8) -> Result<Option<Av1Obu<'_>>, BitstreamError> {
+    for obu in obu_units(bytes) {
+        let obu = obu?;
+        if obu.header.obu_type == obu_type {
+            return Ok(Some(obu));
+        }
+    }
+    Ok(None)
+}
+
+/// The first sequence header OBU of a buffer: see [`find_obu`]. Its
+/// [`Av1Obu::payload`] is what [`sequence::parse_sequence_header_obu`]
+/// takes, its [`Av1Obu::obu`] what [`av1c::write_av1c`] takes.
+pub fn find_sequence_header_obu(bytes: &[u8]) -> Result<Option<Av1Obu<'_>>, BitstreamError> {
+    find_obu(bytes, OBU_SEQUENCE_HEADER)
 }
 
 /// 4.10 leb128 reader. Returns `(value, bytes_consumed)`. Limits
