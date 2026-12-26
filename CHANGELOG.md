@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/OxideAV/oxideav-bitstream/compare/v0.0.5...v0.0.6) - 2026-12-26
+
+### Other
+
+- read the id of the short multilayer H.265 SPS
+- README, CHANGELOG, crate docs: the bridge-facing helpers and their measured cost
+- bridge target for the new helpers, and what it found
+- h264 / hevc / mpeg2 / mpeg4part2: the helpers hardware bridges wrote for themselves
+- SPS parses real streams; picture header through ph_poc_msb_cycle_val, VUI, order count, stream front-end, vvcC
+- parameter-set ids, a bounded store of raw parameter sets, allocation-free RBSP head and SEI walk
+
 ### Fixed
 
 - h266: `parse_sps` refused 44 of the 56 JVET conformance streams staged in the workspace docs. `ref_pic_list_struct()` read `strp_entry_sign_flag` only when the coded `abs_delta_poc_st` was non-zero; the condition is on the variable `AbsDeltaPocSt` (§7.3.10, equation 150), which is the coded value plus 1 unless weighted prediction is enabled and the entry is not the first. `VvcRplsContext` gains `weighted_prediction` for it (set it from `sps_weighted_pred_flag || sps_weighted_bipred_flag` when calling `parse_ref_pic_list_struct` / `write_ref_pic_list_struct` directly). `general_constraints_info()` was walked as 69 fixed bits before `gci_num_additional_bits`; §7.3.3.2 has 71, so every stream with `gci_present_flag` lost two bits. `VvcProfileTierLevel::gci_bits` is two entries longer for such streams.
