@@ -15,11 +15,11 @@
 //! - [`hevc`] — Annex-B framing, VPS, SPS, PPS and minimal slice
 //!   segment header.
 //! - [`h266`] — Annex-B framing, 2-byte NAL header decode, VCL /
-//!   IRAP / parameter-set classifiers, structural VPS / SPS / PPS
-//!   parsers, the picture-header structural prefix
-//!   (7.3.2.8 through `ph_pic_parameter_set_id`) and an SPS-context
-//!   PH variant (`parse_picture_header_with_sps`) that extends through
-//!   `ph_pic_order_cnt_lsb` u(v) and `ph_recovery_poc_cnt` ue(v).
+//!   IRAP / parameter-set classifiers, VPS / SPS / PPS parsers, the
+//!   VUI ([`h266::vui`]), the picture header (7.3.2.8) through
+//!   `ph_poc_msb_cycle_val`, the stream front end ([`h266::stream`]),
+//!   picture order count ([`h266::poc`]) and the `vvcC` record
+//!   ([`h266::vvcc`]).
 //! - [`av1`] — leb128 reader/writer, OBU walker + emitter, sequence
 //!   header and key-frame OBU parsing.
 //!
@@ -32,7 +32,9 @@
 //! the same fields back out. Byte-level NAL
 //! framing helpers (the `emulation_prevention_three_byte` stripper
 //! and its inverse inserter, shared identically across H.264, HEVC
-//! and H.266) live in [`nal`].
+//! and H.266) live in [`nal`], with parameter-set identification, a
+//! bounded store of raw parameter sets ([`nal::ParameterSetStore`]) and
+//! allocation-free RBSP / SEI walkers.
 //!
 //! ## No `unsafe`
 //!

@@ -33,16 +33,17 @@ three HW bridges share, without the SW-codec baggage.
 | - | - | - | - | - |
 | Annex-B / OBU framing | yes | yes | yes | yes (leb128 sizes, OBU walker + emitter) |
 | NAL header decode | yes | yes | yes | n/a |
-| Sequence header (SPS / VPS+SPS / Sequence-Header OBU) | **complete** — scaling lists (§7.3.2.1.1.1) + full VUI/HRD (Annex E) | **complete** — scaling lists (§7.3.4), PCM, ST-RPS w/ §7.4.8 inter-set derivation, LT-RPS, VUI/HRD (§E.2.1–E.2.3), range extension | **complete VPS** (7.3.2.3 — multi-layer OLS/DPB/HRD, §7.4.3.3 derivations) + **complete SPS** (7.3.2.4 — subpics, DPB, timing/HRD, RPL templates, chroma-QP tables, range extension, opaque VUI block) | yes (+ single-op sequence-header writer) |
-| Picture parameter set (PPS / Frame-Header OBU) | **complete** incl. scaling lists via `parse_pps_with_sps` | **complete** — tiles, WPP, scaling lists, range extension | **complete PPS** (7.3.2.5 — tile grid + rectangular-slice layout via the §6.5.1 derivations) + PH structural prefix (7.3.2.8) plus `parse_picture_header_with_sps` through `ph_recovery_poc_cnt` | yes |
+| Sequence header (SPS / VPS+SPS / Sequence-Header OBU) | **complete** — scaling lists (§7.3.2.1.1.1) + full VUI/HRD (Annex E) | **complete** — scaling lists (§7.3.4), PCM, ST-RPS w/ §7.4.8 inter-set derivation, LT-RPS, VUI/HRD (§E.2.1–E.2.3), range extension | **complete VPS** (7.3.2.3 — multi-layer OLS/DPB/HRD, §7.4.3.3 derivations) + **complete SPS** (7.3.2.4 — subpics, DPB, timing/HRD, RPL templates, chroma-QP tables, range extension) + VUI (`h266::vui`, H.274 §7.2) | yes (+ single-op sequence-header writer) |
+| Picture parameter set (PPS / Frame-Header OBU) | **complete** incl. scaling lists via `parse_pps_with_sps` | **complete** — tiles, WPP, scaling lists, range extension | **complete PPS** (7.3.2.5 — tile grid + rectangular-slice layout via the §6.5.1 derivations) + picture header (7.3.2.8) through `ph_poc_msb_cycle_val`, from a PH unit or a slice header | yes |
 | SPS/PPS **writers** (byte-exact parse→write inverses) | yes — pinned byte-exact on both fixtures | yes — VPS+SPS+PPS, pinned byte-exact on the fixture (lossless PTL / ST-RPS-coding / ordering-info retention) | **VPS + SPS + PPS byte-exact** on their complete walks, plus OPI / DCI / APS / AUD / SEI (incl. a lossless `profile_tier_level`/GCI walk) | sequence-header OBU writer, byte-exact on the fixture |
 | SEI / metadata | framing (§7.3.2.3) + buffering_period / pic_timing / itu_t_t35 / user_data_unregistered / recovery_point (§D.1), writer included | framing (§7.3.5) + typed decode **and encode**: HDR payloads (MDCV/CLL), t35, unregistered, recovery point, plus HRD-coupled buffering_period / pic_timing (§D.2.2/§D.2.3) against an `SeiHrdContext` | framing (§7.3.6) + **all** Annex-D payloads (BP / PT / DUI / nesting / SLI / manifest / prefix indication / CREI), decode + byte-exact encode; APS families (ALF / LMCS / scaling lists) parse + byte-exact write | metadata OBU §5.8 — HDR CLL/MDCV, scalability structure, ITU-T T.35, timecode; parse + write |
 | Minimal slice header (IDR / I-slice / KEY_FRAME) | yes | yes | deferred | yes |
 | Complete slice / frame header, every picture type | **yes** — `h264::slice` (I/P/B/SP/SI: list modification, pred weights, MMCO, field/MBAFF, slice-data offset) | **yes** — `hevc::slice` (inline / SPS ST-RPS incl. inter-set prediction, LT pictures, list modification, pred weights, collocated / TMVP, entry points, dependent segments, slice-data byte offset + emulation count, inline-RPS bit size) | deferred | **yes** — `av1::frame` (key / inter / intra-only / switch / show_existing; frame ids, ref_order_hint, short ref signaling, superres, tiles, quant + QM, segmentation, delta q/lf, LF, CDEF, LR, TX mode, skip mode, global motion, film grain) + `av1::sequence` (all operating points, decoder model) + tile groups |
-| Stream front end (parameter-set tables, per-NAL events, picture boundaries) | **yes** — `h264::stream` (§7.4.1.2.4) | **yes** — `hevc::stream` | — | `av1::iter_obus` |
-| Picture order count + reference state (DPB marking, list construction) | **yes** — `h264::poc` (types 0/1/2) + `h264::dpb` (frame stores, §8.2.4 frames/fields, §8.2.5 sliding window / MMCO 1–6, frame_num gaps) | **yes** — `hevc::dpb` (NoRaslOutputFlag + RASL skip, §8.3.1 POC, §8.3.2 RPS marking, §8.3.4 lists) | — | **yes** — `av1::frame::Av1RefState` (§7.20 update / §7.21 load, `load_previous()` / `setup_past_independence()`, §7.8 set_frame_refs, setup_shear) |
+| Stream front end (parameter-set tables, per-NAL events, picture boundaries) | **yes** — `h264::stream` (§7.4.1.2.4) | **yes** — `hevc::stream` | **yes** — `h266::stream` (base layer; picture header per picture, §7.4.2.4.4) | `av1::iter_obus` |
+| Picture order count + reference state (DPB marking, list construction) | **yes** — `h264::poc` (types 0/1/2) + `h264::dpb` (frame stores, §8.2.4 frames/fields, §8.2.5 sliding window / MMCO 1–6, frame_num gaps) | **yes** — `hevc::dpb` (NoRaslOutputFlag + RASL skip, §8.3.1 POC, §8.3.2 RPS marking, §8.3.4 lists) | order count only — `h266::poc` (§8.3.1, CLVSS + RASL skip per §8.1.2) | **yes** — `av1::frame::Av1RefState` (§7.20 update / §7.21 load, `load_previous()` / `setup_past_independence()`, §7.8 set_frame_refs, setup_shear) |
 | Scaling lists in effect (fall-back rules, defaults, scans) | **yes** — `h264::scaling` | **yes** — `hevc::scaling` (Tables 7-5/7-6, list prediction, DC, diagonal scan) | — | — |
 | Access unit delimiter (AUD) parse + write | yes (`primary_pic_type` u(3)) | yes (`pic_type` u(3), incl. reserved-value pass-through) | yes (`aud_irap_or_gdr_flag` u(1) + `aud_pic_type` u(3), incl. reserved-value pass-through) | n/a (OBU framing handles AU boundaries) |
+| Decoder configuration record (ISO/IEC 14496-15) | `h264::avcc` (parse) | `hevc::hvcc` (parse) | `h266::vvcc` (parse + write) | — |
 | DCT, entropy decode, motion compensation, in-loop filtering | no | no | no | no |
 | FMO / ASO / multiple slice groups | rejected | n/a | n/a | n/a |
 | SCC / multilayer / 3D extension payloads | n/a | rejected (presence flags parse) | n/a | n/a |
@@ -138,6 +139,7 @@ crate:
 | - | - | - | - |
 | H.264 | `h264::stream::H264Parser::process_nal` → `H264Event::Slice` (full `SliceHeader`, `first_of_picture`, `slice_data_bit_offset`) | `h264::dpb::Dpb`: `begin_picture` (POC, frame_num gaps, field pairing) → `ref_pic_lists` per slice → `finish_picture` (marking, released keys); `references()` for ReferenceFrames | `h264::scaling::picture_scaling_matrix`, `H264Sps::crop_rect` |
 | HEVC | `hevc::stream::HevcParser::process_nal` → `HevcEvent::Slice` (full `SliceSegmentHeader` incl. `slice_data_byte_offset`, `header_emulation_bytes`, `st_rps_bits`) | `hevc::dpb::HevcDpb`: `begin_picture` (POC, RPS lists, RASL `skip`) → `ref_pic_lists` → `finish_picture`; `end_of_sequence()` | `hevc::scaling::HevcScalingLists::in_effect`, `hevc::slice::tile_sizes_in_ctbs` |
+| H.266 | `h266::stream::VvcParser::process_nal` → `VvcEvent::Slice` (`first_of_picture`, the picture's header through `ph_poc_msb_cycle_val`, its SPS id) | `h266::poc::VvcPocState`: `next` (order count, sequence start, RASL to skip), `end_of_sequence()` | `VvcSps::{cropped_width, cropped_height, max_num_reorder_pics, vui}` |
 | VP9 | `vp9::frame::split_superframe` → `Vp9State::decode_frame_header` | `Vp9State` (slot sizes / colour, persistent LF deltas + segmentation) | `Vp9FrameHeader::{dc_quant, ac_quant, loop_filter_levels}` |
 | AV1 | `av1::iter_obus` → `av1::sequence::parse_sequence_header_obu` / `Av1RefState::parse_frame_header` → `av1::frame::parse_tile_group` | `Av1RefState::update` after the last tile group (or a show_existing header) | `av1::frame::setup_shear` (global-motion validity), film grain in force |
 
@@ -193,9 +195,44 @@ walks a complete Annex-B / OBU stream, finds the first
 IDR / keyframe access unit, and returns the parsed parameters
 plus a slice (or set of slices) of bytes the HW decoder consumes.
 
+## What a decode session needs around the pictures
+
+Hardware decoders that take whole access units (VideoToolbox, and the
+session-setup side of the others) do their own slice parsing, but the
+bridge still has to keep the parameter sets, find where decoding can
+start, put pictures back in display order and describe the stream.
+These are the calls for that; none of them allocates per picture
+except where a parsed record is returned.
+
+| Need | Call |
+| - | - |
+| Which parameter set is this NAL unit, and which id | `nal::NalCodec::parameter_set` — reads no further than the id, range-checked |
+| Keep every parameter set a stream has sent, by id | `nal::ParameterSetStore` — one slot per id the standard allows (H.264 32 + 256; H.265 / H.266 16 + 16 + 64), base layer only, size limit per unit: it cannot grow |
+| Parameter sets and length size from the container | `h264::avcc`, `hevc::hvcc`, `h266::vvcc` — borrowing parsers; `h266::vvcc::write_vvcc` |
+| Colour signal | `H264Vui::colour_description`, `HevcVui::colour_description`, `VvcSps::vui()` → `VvcVui::colour_description` |
+| Output size | `H264Sps::display_width` / `display_height`, `HevcSps::display_width` / `display_height`, `VvcSps::cropped_width` / `cropped_height` |
+| Reorder depth | `H264Sps::max_num_reorder_frames` (stated, or `MaxDpbFrames` of the level), `HevcSps::sps_max_num_reorder_pics`, `VvcSps::max_num_reorder_pics` |
+| Can decoding start here | H.264: IDR, or `h264::sei::has_recovery_point`; HEVC: `hevc::is_irap` (+ `hevc::sei::has_recovery_point`); H.266: IRAP / GDR types, `VvcPoc::starts_sequence` |
+| Display order | `h264::poc` (incl. MMCO 5 via `SliceHeader::has_mmco5`), `hevc::dpb`, `h266::poc` |
+| First bytes of a payload without a copy | `nal::rbsp_head`, `nal::RbspBytes`, `nal::sei_payload_types` |
+| MPEG-2 picture kind, field pictures, repeat flags | `mpeg2::parse_picture` → `Mpeg2Picture` (`is_b_picture`, `is_completed_by`, `top_field_first`, `display_periods`) |
+| MPEG-4 Part 2 VOP kind and configuration prefix | `mpeg4part2::{vop_coding_type, configuration_headers, has_video_object_layer}` |
+
+Measured cost (Apple M5 Max, release build, best of five runs): reading a
+parameter-set id 9–29 ns (the H.265 SPS id, behind
+`profile_tier_level()`, is the slow one; the full SPS parsers take
+110 ns to 1.5 µs); filing a repeated parameter set 16 ns, 29 ns when it
+replaces one; the H.266 picture header of a slice 22 ns, the same for
+a 4 MiB slice; `VvcParser::process_nal` on such a slice 38 ns, and
+78 ns per picture for parser plus order count over a whole conformance
+stream, SPS parse included; H.266 VUI 9 ns; `vvcC` parse and walk of
+four units 14 ns; the recovery-point walk of a 682-byte SEI unit 166 ns
+(the allocating SEI parser: 394 ns); `mpeg2::parse_picture` 8 ns for a
+1 kB unit (the allocating start-code scan of it: 400 ns).
+
 ## Fuzzing
 
-`fuzz/` holds three `cargo fuzz` panic-hardening targets. Because this
+`fuzz/` holds four `cargo fuzz` panic-hardening targets. Because this
 crate parses attacker-controlled bitstream bytes to populate GPU
 parameter buffers, every entry point must return `Ok` / `Err` — never
 panic, overflow, slice out of bounds, or loop unboundedly — on *any*
@@ -212,6 +249,17 @@ input.
   quantizers / filter levels; AV1 OBUs → sequence / frame headers →
   reference state → tile groups), asserting the
   list sizes and a bounded DPB.
+- `bridge` — the helpers of the previous section: parameter-set ids
+  and the bounded store (never more sets than slots, never a unit
+  above the size limit, the id the full parser reads), the in-place
+  RBSP / SEI walkers against their allocating counterparts, the three
+  decoder configuration records (units inside the input, `vvcC`
+  write → parse), the H.266 VUI / picture header / stream front end /
+  order count behind a seeded SPS, and the MPEG-2 / MPEG-4 Part 2
+  picture-unit scanners. Findings fixed in-tree: an addition overflow
+  on `sps_log2_min_luma_coding_block_size_minus2` in the H.266 SPS
+  parser, and a slice whose PPS was re-sent between its PH unit and
+  itself resolving to an SPS that was never sent.
 - `parsers` — drives the per-codec header parsers (H.264 incl. SEI,
   HEVC, H.266 incl. APS + SEI, MPEG-2, VC-1, VP8, VP9, AV1 metadata,
   framing converters) at multiple input-derived byte offsets, feeds

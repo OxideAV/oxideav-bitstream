@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- h266: `parse_sps` refused 44 of the 56 JVET conformance streams staged in the workspace docs. `ref_pic_list_struct()` read `strp_entry_sign_flag` only when the coded `abs_delta_poc_st` was non-zero; the condition is on the variable `AbsDeltaPocSt` (§7.3.10, equation 150), which is the coded value plus 1 unless weighted prediction is enabled and the entry is not the first. `VvcRplsContext` gains `weighted_prediction` for it (set it from `sps_weighted_pred_flag || sps_weighted_bipred_flag` when calling `parse_ref_pic_list_struct` / `write_ref_pic_list_struct` directly). `general_constraints_info()` was walked as 69 fixed bits before `gci_num_additional_bits`; §7.3.3.2 has 71, so every stream with `gci_present_flag` lost two bits. `VvcProfileTierLevel::gci_bits` is two entries longer for such streams.
+- h266: an addition overflow on a hostile `sps_log2_min_luma_coding_block_size_minus2` in `parse_sps` (a panic in debug builds).
+- h266: `parse_picture_header_with_sps` reports `UnexpectedEnd` for a header cut before the last field it reads instead of filling in zero bits, and examines only the first 24 payload bytes.
+
+### Added
+
+- h266: the picture header is read through the `ph_extra_bit` run and `ph_poc_msb_cycle_val` (`VvcPictureHeader::ph_poc_msb_cycle_val`); `parse_slice_picture_header` reads it from a slice header (`sh_picture_header_in_slice_header_flag`), `peek_picture_header_pps_id` gives the PPS id of either form without parameter sets.
+- `h266::vui`: `VvcVui` and `parse_vui_payload` — `vui_parameters()` of ITU-T H.274 §7.2 (source scan flags, aspect ratio, overscan, colour description, chroma sample location); `VvcSps::vui()`.
+- `h266::poc`: `VvcPocState` — `PicOrderCntVal` per §8.3.1 with the `NoOutputBeforeRecoveryFlag` rules of §8.1.2 (sequence starts, RASL pictures to skip).
+- `h266::stream`: `VvcParser` — fixed 16-entry SPS and 64-entry PPS tables, base layer only, one event per NAL unit, the picture header of every picture resolved against its SPS.
+- `h266::vvcc`: `VvcDecoderConfigurationRecord` (ISO/IEC 14496-15 §11.2.4.2, with the `VvcPTLRecord`), bare or behind the version / flags word of its box, and `write_vvcc`.
+- `VvcSps::{cropped_width, cropped_height, chroma_subsampling, num_extra_ph_bits, max_num_reorder_pics}`.
+- `h264::avcc::AvcDecoderConfigurationRecord`, `hevc::hvcc::HevcDecoderConfigurationRecord` (ISO/IEC 14496-15 §5.3.2.1.2, §8.3.2.1.2): borrowing parsers that validate every count and length.
+- `H264Sps::max_dpb_frames` (Table A-1) and `H264Sps::max_num_reorder_frames` (stated, or inferred per §E.2.1); `H264Vui::colour_description`, `HevcVui::colour_description`.
+- `h264::sei::has_recovery_point`, `hevc::sei::has_recovery_point`: in-place walk of the SEI framing.
+- `nal::NalCodec::parameter_set`: kind, id, layer and (for a PPS) SPS id of a parameter-set NAL unit of any of the three codecs, reading no further than the id; ids are range-checked against the standards' limits.
+- `nal::ParameterSetStore`: the raw parameter sets of a stream's base layer, one slot per allowed id and a size limit per unit — bounded by construction.
+- `nal::rbsp_head`, `nal::RbspBytes`, `nal::sei_payload_types`: emulation-prevention removal and SEI message walking without allocation.
+- mpeg2: `start_codes` (lazy), `parse_picture` and `Mpeg2Picture` (B-pictures, field pictures and their pairing, `top_field_first`, `repeat_first_field` display periods), `PICTURE_CODING_TYPE_*` / `PICTURE_STRUCTURE_*`.
+- `mpeg4part2`: start-code values of ISO/IEC 14496-2 Table 6-3, `vop_coding_type`, `configuration_headers`, `has_video_object_layer`.
+- fuzz target `bridge` for all of the above.
+
 ## [0.0.5](https://github.com/OxideAV/oxideav-bitstream/compare/v0.0.4...v0.0.5) - 2026-12-13
 
 ### Other
