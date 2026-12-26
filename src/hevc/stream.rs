@@ -6,10 +6,23 @@
 //! emulation prevention bytes in place). Dependent slice segments are
 //! completed from the preceding independent segment of the picture.
 
-use super::slice::{SliceSegmentHeader, parse_slice_segment_header, peek_slice_pps_id};
+//!
+//! A sequence whose SPS or PPS carries a screen content coding,
+//! multilayer or 3D extension is refused by default, as the parameter
+//! set parsers refuse it. [`HevcParser::with_extension_sequences`]
+//! accepts it instead, as far as display order needs: the parameter
+//! sets are kept from their general syntax and the slices are reported
+//! with the head of their header ([`SliceSegmentHeader::head_only`]),
+//! which is what [`HevcDpb::begin_picture`](super::dpb::HevcDpb::begin_picture)
+//! takes.
+
+use super::slice::{
+    SliceSegmentHeader, parse_slice_segment_header, parse_slice_segment_header_head,
+    peek_slice_pps_id,
+};
 use super::{
     HevcPps, HevcSps, HevcVps, NAL_TYPE_AUD, NAL_TYPE_PPS, NAL_TYPE_SPS, NAL_TYPE_VPS, nal_header,
-    parse_pps_nal, parse_sps_nal, parse_vps_nal,
+    parse_pps_nal, parse_pps_nal_general, parse_sps_nal, parse_sps_nal_general, parse_vps_nal,
 };
 use crate::BitstreamError;
 
@@ -67,6 +80,7 @@ pub struct HevcParser {
     sps: Vec<Option<HevcSps>>,
     pps: Vec<Option<HevcPps>>,
     last_independent: Option<SliceSegmentHeader>,
+    extension_sequences: bool,
 }
 
 impl Default for HevcParser {
@@ -82,7 +96,21 @@ impl HevcParser {
             sps: vec![None; 16],
             pps: vec![None; 64],
             last_independent: None,
+            extension_sequences: false,
         }
+    }
+
+    /// Accept sequences with SCC / multilayer / 3D extensions (see the
+    /// module docs): their parameter sets are stored without the
+    /// extension payloads and their slices come with
+    /// [`SliceSegmentHeader::head_only`] headers. Sequences without
+    /// those extensions are parsed completely either way. Off by
+    /// default: a head-only header cannot fill a slice parameter
+    /// buffer.
+    #[must_use]
+    pub fn with_extension_sequences(mut self, accept: bool) -> Self {
+        self.extension_sequences = accept;
+        self
     }
 
     pub fn vps(&self, id: u8) -> Option<&HevcVps> {
@@ -147,7 +175,11 @@ impl HevcParser {
                 Ok(HevcEvent::Vps(id))
             }
             NAL_TYPE_SPS => {
-                let sps = parse_sps_nal(nal)?;
+                let sps = if self.extension_sequences {
+                    parse_sps_nal_general(nal)?
+                } else {
+                    parse_sps_nal(nal)?
+                };
                 let id = sps.sps_seq_parameter_set_id;
                 if id > 15 {
                     return Err(BitstreamError::invalid("sps_seq_parameter_set_id > 15"));
@@ -156,7 +188,11 @@ impl HevcParser {
                 Ok(HevcEvent::Sps(id))
             }
             NAL_TYPE_PPS => {
-                let pps = parse_pps_nal(nal)?;
+                let pps = if self.extension_sequences {
+                    parse_pps_nal_general(nal)?
+                } else {
+                    parse_pps_nal(nal)?
+                };
                 let id = pps.pps_pic_parameter_set_id;
                 if id > 63 {
                     return Err(BitstreamError::invalid("pps_pic_parameter_set_id > 63"));
@@ -189,7 +225,17 @@ impl HevcParser {
         } else {
             self.last_independent.as_ref()
         };
-        let header = parse_slice_segment_header(nal, sps, pps, prev)?;
+        let extended = sps.sps_scc_extension_flag
+            || sps.sps_multilayer_extension_flag
+            || sps.sps_3d_extension_flag
+            || pps.pps_scc_extension_flag
+            || pps.pps_multilayer_extension_flag
+            || pps.pps_3d_extension_flag;
+        let header = if extended && self.extension_sequences {
+            parse_slice_segment_header_head(nal, sps, pps, prev)?
+        } else {
+            parse_slice_segment_header(nal, sps, pps, prev)?
+        };
         if !header.dependent_slice_segment_flag {
             self.last_independent = Some(header.clone());
         }

@@ -182,6 +182,10 @@ pub struct SliceSegmentHeader {
     pub header_bytes: usize,
     /// Emulation prevention bytes inside those header bytes.
     pub header_emulation_bytes: usize,
+    /// The header was read by [`parse_slice_segment_header_head`]: the
+    /// fields after `slice_temporal_mvp_enabled_flag` (and the two
+    /// byte counts above) are at their defaults, not the stream's.
+    pub head_only: bool,
 }
 
 impl SliceSegmentHeader {
@@ -273,6 +277,132 @@ pub fn peek_slice_pps_id(nal: &[u8]) -> Result<u8, BitstreamError> {
     Ok(id as u8)
 }
 
+/// Bytes of a slice NAL unit the head readers look at. The syntax up
+/// to `slice_temporal_mvp_enabled_flag` is bounded by the standard's
+/// own limits (a 32-bit address, 16 short-term and 33 long-term
+/// entries of at most 81 bits each): under 500 bytes, 750 with an
+/// emulation prevention byte after every two.
+const HEAD_BYTES: usize = 1024;
+
+/// `slice_pic_order_cnt_lsb` of an independent slice segment NAL unit
+/// (2-byte header first), read with nothing but the fields that
+/// precede it in §7.3.6.1; 0 for an IDR picture, where the element is
+/// absent and inferred (§7.4.7.1).
+///
+/// `sps` and `pps` are the active parameter sets; only their general
+/// syntax matters, so records from
+/// [`parse_sps_nal_general`](super::parse_sps_nal_general) /
+/// [`parse_pps_nal_general`](super::parse_pps_nal_general) do: this
+/// works for sequences with SCC, multilayer or 3D extensions, whose
+/// slice headers [`parse_slice_segment_header`] refuses. The layer is
+/// not checked; in a layer above the base layer the element can be
+/// absent (§F.7.3.6.1), which this reader does not model.
+///
+/// A dependent slice segment carries no order count of its own and is
+/// an error. No allocation; at most 24 bytes of the unit are examined.
+pub fn peek_slice_pic_order_cnt_lsb(
+    nal: &[u8],
+    sps: &HevcSps,
+    pps: &HevcPps,
+) -> Result<u32, BitstreamError> {
+    if nal.len() < 3 {
+        return Err(BitstreamError::unexpected_end("slice NAL unit"));
+    }
+    let (forbidden, nal_unit_type, _, tid_plus1) = nal_header(nal[0], nal[1]);
+    if forbidden != 0 || tid_plus1 == 0 {
+        return Err(BitstreamError::invalid("HEVC NAL unit header"));
+    }
+    if nal_unit_type > 21 || matches!(nal_unit_type, 10..=15) {
+        return Err(BitstreamError::invalid(format!(
+            "nal_unit_type {nal_unit_type} is not a coded slice"
+        )));
+    }
+    // 2 flags, a 13-bit id code, a flag, a 32-bit address, 7 reserved
+    // flags, a 5-bit type code, a flag, 2 bits and 16 of count.
+    let (head, len) = crate::nal::rbsp_head::<16>(&nal[2..]);
+    let mut r = BitReader::new(&head[..len]);
+    let result = peek_order_count(&mut r, nal_unit_type, sps, pps);
+    cut_short(&r, result)
+}
+
+fn peek_order_count(
+    r: &mut BitReader<'_>,
+    nal_unit_type: u8,
+    sps: &HevcSps,
+    pps: &HevcPps,
+) -> Result<u32, BitstreamError> {
+    let first = r.u(1) != 0;
+    if (16..=23).contains(&nal_unit_type) {
+        r.u(1);
+    }
+    let pps_id = r.ue()?;
+    if pps_id > 63 || pps_id as u8 != pps.pps_pic_parameter_set_id {
+        return Err(BitstreamError::invalid(format!(
+            "slice_pic_parameter_set_id {pps_id} against PPS {}",
+            pps.pps_pic_parameter_set_id
+        )));
+    }
+    if !first {
+        if pps.dependent_slice_segments_enabled_flag && r.u(1) != 0 {
+            return Err(BitstreamError::invalid(
+                "a dependent slice segment has no order count of its own",
+            ));
+        }
+        r.u(ceil_log2(pic_size_in_ctbs(sps)?));
+    }
+    r.skip(usize::from(pps.num_extra_slice_header_bits));
+    HevcSliceType::from_raw(r.ue()?)?;
+    if pps.output_flag_present_flag {
+        r.u(1);
+    }
+    if sps.separate_colour_plane_flag {
+        r.u(2);
+    }
+    let lsb = if matches!(nal_unit_type, NAL_TYPE_IDR_W_RADL | NAL_TYPE_IDR_N_LP) {
+        0
+    } else {
+        r.u(poc_lsb_bits(sps)?)
+    };
+    check_end(r, "slice_pic_order_cnt_lsb")?;
+    Ok(lsb)
+}
+
+/// Bits of `slice_pic_order_cnt_lsb` (§7.4.3.2.1:
+/// `log2_max_pic_order_cnt_lsb_minus4` in 0..=12).
+fn poc_lsb_bits(sps: &HevcSps) -> Result<u32, BitstreamError> {
+    let bits = u32::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4;
+    if bits > 16 {
+        return Err(BitstreamError::invalid(
+            "SPS log2_max_pic_order_cnt_lsb_minus4 > 12",
+        ));
+    }
+    Ok(bits)
+}
+
+/// Parse a slice segment header through `slice_temporal_mvp_enabled_flag`
+/// (§7.3.6.1): the NAL unit header, picture start and address,
+/// `slice_type`, `pic_output_flag`, `slice_pic_order_cnt_lsb`, the
+/// short-term reference picture set in force and the long-term
+/// pictures — everything picture order count and reference picture set
+/// derivation take ([`HevcDpb::begin_picture`](super::dpb::HevcDpb::begin_picture)),
+/// and nothing that depends on an extension payload.
+///
+/// Unlike [`parse_slice_segment_header`] this accepts sequences whose
+/// SPS or PPS carries an SCC, multilayer or 3D extension (records from
+/// [`parse_sps_nal_general`](super::parse_sps_nal_general) /
+/// [`parse_pps_nal_general`](super::parse_pps_nal_general)). The
+/// result has [`SliceSegmentHeader::head_only`] set and the remaining
+/// fields at their defaults; a dependent slice segment copies the head
+/// of `prev`. At most the first kilobyte of the unit is examined.
+pub fn parse_slice_segment_header_head(
+    nal: &[u8],
+    sps: &HevcSps,
+    pps: &HevcPps,
+    prev: Option<&SliceSegmentHeader>,
+) -> Result<SliceSegmentHeader, BitstreamError> {
+    parse_header(nal, sps, pps, prev, true)
+}
+
 /// Parse a complete slice segment header from a whole NAL unit (2-byte
 /// header first, emulation prevention bytes in place). `prev` is the
 /// preceding independent slice segment header of the same picture; it
@@ -282,6 +412,16 @@ pub fn parse_slice_segment_header(
     sps: &HevcSps,
     pps: &HevcPps,
     prev: Option<&SliceSegmentHeader>,
+) -> Result<SliceSegmentHeader, BitstreamError> {
+    parse_header(nal, sps, pps, prev, false)
+}
+
+fn parse_header(
+    nal: &[u8],
+    sps: &HevcSps,
+    pps: &HevcPps,
+    prev: Option<&SliceSegmentHeader>,
+    head_only: bool,
 ) -> Result<SliceSegmentHeader, BitstreamError> {
     if nal.len() < 3 {
         return Err(BitstreamError::unexpected_end("slice NAL unit"));
@@ -295,14 +435,18 @@ pub fn parse_slice_segment_header(
             "nal_unit_type {nal_unit_type} is not a coded slice"
         )));
     }
-    if sps.sps_scc_extension_flag || sps.sps_multilayer_extension_flag || sps.sps_3d_extension_flag
-    {
+    let sps_extended = sps.sps_scc_extension_flag
+        || sps.sps_multilayer_extension_flag
+        || sps.sps_3d_extension_flag;
+    let pps_extended = pps.pps_scc_extension_flag
+        || pps.pps_multilayer_extension_flag
+        || pps.pps_3d_extension_flag;
+    if !head_only && sps_extended {
         return Err(BitstreamError::unsupported(
             "slice headers of SCC / multilayer / 3D sequences",
         ));
     }
-    if pps.pps_scc_extension_flag || pps.pps_multilayer_extension_flag || pps.pps_3d_extension_flag
-    {
+    if !head_only && pps_extended {
         return Err(BitstreamError::unsupported(
             "slice headers with SCC / multilayer / 3D picture parameter sets",
         ));
@@ -312,13 +456,48 @@ pub fn parse_slice_segment_header(
     if sps.bit_depth_luma_minus8 > 8 || sps.bit_depth_chroma_minus8 > 8 {
         return Err(BitstreamError::invalid("SPS bit depth above 16"));
     }
-    let escaped = &nal[2..];
+    let escaped = if head_only {
+        &nal[2..nal.len().min(2 + HEAD_BYTES)]
+    } else {
+        &nal[2..]
+    };
     let rbsp = ebsp_to_rbsp(escaped);
     let mut r = BitReader::new(&rbsp);
+    let unit = (nal_unit_type, nuh_layer_id, tid_plus1 - 1);
+    let extended = sps_extended || pps_extended;
+    let result = parse_fields(&mut r, escaped, unit, sps, pps, prev, head_only, extended);
+    cut_short(&r, result)
+}
+
+/// Bits past the end read as zero: whatever the syntax made of them,
+/// an error met there means the header was cut short.
+fn cut_short<T>(r: &BitReader<'_>, result: Result<T, BitstreamError>) -> Result<T, BitstreamError> {
+    match result {
+        Err(e) if r.bit_pos() > r.total_bits() => match e {
+            BitstreamError::UnexpectedEnd(_) => Err(e),
+            e => Err(BitstreamError::unexpected_end(format!(
+                "slice segment header truncated ({e})"
+            ))),
+        },
+        result => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_fields(
+    r: &mut BitReader<'_>,
+    escaped: &[u8],
+    (nal_unit_type, nuh_layer_id, temporal_id): (u8, u8, u8),
+    sps: &HevcSps,
+    pps: &HevcPps,
+    prev: Option<&SliceSegmentHeader>,
+    head_only: bool,
+    extended: bool,
+) -> Result<SliceSegmentHeader, BitstreamError> {
     let mut h = SliceSegmentHeader {
         nal_unit_type,
         nuh_layer_id,
-        temporal_id: tid_plus1 - 1,
+        temporal_id,
         first_slice_segment_in_pic_flag: r.u(1) != 0,
         pic_output_flag: true,
         collocated_from_l0_flag: true,
@@ -382,8 +561,54 @@ pub fn parse_slice_segment_header(
             h.no_output_of_prior_pics_flag,
             h.slice_segment_address,
         ) = keep;
+        if head_only && !p.head_only {
+            // Only the head is promised: drop what a complete `prev`
+            // read after it.
+            h = SliceSegmentHeader {
+                nal_unit_type: h.nal_unit_type,
+                nuh_layer_id: h.nuh_layer_id,
+                temporal_id: h.temporal_id,
+                first_slice_segment_in_pic_flag: h.first_slice_segment_in_pic_flag,
+                no_output_of_prior_pics_flag: h.no_output_of_prior_pics_flag,
+                slice_pic_parameter_set_id: h.slice_pic_parameter_set_id,
+                dependent_slice_segment_flag: true,
+                slice_segment_address: h.slice_segment_address,
+                slice_reserved_flags: h.slice_reserved_flags,
+                slice_type: h.slice_type,
+                pic_output_flag: h.pic_output_flag,
+                colour_plane_id: h.colour_plane_id,
+                slice_pic_order_cnt_lsb: h.slice_pic_order_cnt_lsb,
+                short_term_ref_pic_set_sps_flag: h.short_term_ref_pic_set_sps_flag,
+                short_term_ref_pic_set_idx: h.short_term_ref_pic_set_idx,
+                delta_idx_minus1: h.delta_idx_minus1,
+                short_term_rps: h.short_term_rps,
+                st_rps_bits: h.st_rps_bits,
+                num_long_term_sps: h.num_long_term_sps,
+                num_long_term_pics: h.num_long_term_pics,
+                long_term_refs: h.long_term_refs,
+                slice_temporal_mvp_enabled_flag: h.slice_temporal_mvp_enabled_flag,
+                collocated_from_l0_flag: true,
+                ..SliceSegmentHeader::default()
+            };
+        } else if !head_only && p.head_only {
+            return Err(BitstreamError::invalid(
+                "dependent slice segment completed from a head-only header",
+            ));
+        }
     } else {
-        parse_independent(&mut r, &mut h, sps, pps, chroma_array_type)?;
+        // §7.4.7.1: an IRAP picture has only I slices — unless it may
+        // refer to itself (`pps_curr_pic_ref_enabled_flag`, in the
+        // unread SCC extension).
+        let irap_is_intra = !extended;
+        parse_independent_head(r, &mut h, sps, pps, irap_is_intra)?;
+        if !head_only {
+            parse_independent_tail(r, &mut h, sps, pps, chroma_array_type)?;
+        }
+    }
+    if head_only {
+        check_end(r, "its head")?;
+        h.head_only = true;
+        return Ok(h);
     }
     if pps.tiles.is_some() || pps.entropy_coding_sync_enabled_flag {
         h.num_entry_point_offsets = r.ue()?;
@@ -402,7 +627,7 @@ pub fn parse_slice_segment_header(
             for _ in 0..h.num_entry_point_offsets {
                 h.entry_point_offset_minus1
                     .push(r.u(h.offset_len_minus1 + 1));
-                check_end(&r, "entry points")?;
+                check_end(r, "entry points")?;
             }
         }
     }
@@ -422,25 +647,26 @@ pub fn parse_slice_segment_header(
         ));
     }
     r.align_to_byte();
-    check_end(&r, "byte_alignment")?;
+    check_end(r, "byte_alignment")?;
     h.header_bytes = r.bit_pos() / 8;
     h.header_emulation_bytes =
         crate::nal::emulation_prevention_bytes_before(escaped, h.header_bytes);
     Ok(h)
 }
 
-fn parse_independent(
+/// `slice_reserved_flag[]` through `slice_temporal_mvp_enabled_flag`.
+fn parse_independent_head(
     r: &mut BitReader<'_>,
     h: &mut SliceSegmentHeader,
     sps: &HevcSps,
     pps: &HevcPps,
-    chroma_array_type: u8,
+    irap_is_intra: bool,
 ) -> Result<(), BitstreamError> {
     for i in 0..u32::from(pps.num_extra_slice_header_bits) {
         h.slice_reserved_flags |= r.u(1) << i;
     }
     h.slice_type = HevcSliceType::from_raw(r.ue()?)?;
-    if h.is_irap() && h.nuh_layer_id == 0 && h.slice_type != HevcSliceType::I {
+    if irap_is_intra && h.is_irap() && h.nuh_layer_id == 0 && h.slice_type != HevcSliceType::I {
         return Err(BitstreamError::invalid("IRAP slice that is not an I slice"));
     }
     if pps.output_flag_present_flag {
@@ -450,7 +676,7 @@ fn parse_independent(
         h.colour_plane_id = r.u(2) as u8;
     }
     if !h.is_idr() {
-        h.slice_pic_order_cnt_lsb = r.u(u32::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4);
+        h.slice_pic_order_cnt_lsb = r.u(poc_lsb_bits(sps)?);
         h.short_term_ref_pic_set_sps_flag = r.u(1) != 0;
         let num_sets = sps.short_term_rps.len();
         if !h.short_term_ref_pic_set_sps_flag {
@@ -540,6 +766,18 @@ fn parse_independent(
             h.slice_temporal_mvp_enabled_flag = r.u(1) != 0;
         }
     }
+    Ok(())
+}
+
+/// `slice_sao_luma_flag` through
+/// `slice_loop_filter_across_slices_enabled_flag`.
+fn parse_independent_tail(
+    r: &mut BitReader<'_>,
+    h: &mut SliceSegmentHeader,
+    sps: &HevcSps,
+    pps: &HevcPps,
+    chroma_array_type: u8,
+) -> Result<(), BitstreamError> {
     if sps.sample_adaptive_offset_enabled_flag {
         h.slice_sao_luma_flag = r.u(1) != 0;
         if chroma_array_type != 0 {

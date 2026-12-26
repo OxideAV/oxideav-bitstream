@@ -1627,6 +1627,29 @@ pub fn parse_vps_nal(nal: &[u8]) -> Result<HevcVps, BitstreamError> {
 
 /// Parse an SPS NAL (with two-byte NAL header at index 0..1).
 pub fn parse_sps_nal(nal: &[u8]) -> Result<HevcSps, BitstreamError> {
+    parse_sps(nal, false)
+}
+
+/// Parse the general syntax of an SPS NAL unit (§7.3.2.2.1) and its
+/// range extension, whatever follows.
+///
+/// [`parse_sps_nal`] refuses a sequence parameter set that carries a
+/// multilayer (§F.7.3.2.2.4), 3D (§I.7.3.2.2.5) or screen content
+/// coding (§7.3.2.2.3) extension, because a record without those
+/// payloads cannot fill a hardware parameter buffer. They are the last
+/// things in the RBSP, though: everything before them — picture size,
+/// sample layout, order-count width, reference picture sets, VUI — is
+/// the same syntax, and this entry point returns it with
+/// `sps_multilayer_extension_flag` / `sps_3d_extension_flag` /
+/// `sps_scc_extension_flag` set and the payloads left unread. It is
+/// what display-order derivation and stream description need
+/// ([`slice::parse_slice_segment_header_head`],
+/// [`stream::HevcParser::with_extension_sequences`]).
+pub fn parse_sps_nal_general(nal: &[u8]) -> Result<HevcSps, BitstreamError> {
+    parse_sps(nal, true)
+}
+
+fn parse_sps(nal: &[u8], general_only: bool) -> Result<HevcSps, BitstreamError> {
     if nal.len() < 2 {
         return Err(BitstreamError::unexpected_end(
             "SPS NAL shorter than 2 bytes",
@@ -1815,7 +1838,10 @@ pub fn parse_sps_nal(nal: &[u8]) -> Result<HevcSps, BitstreamError> {
             cabac_bypass_alignment_enabled_flag: r.u(1) != 0,
         });
     }
-    if sps.sps_multilayer_extension_flag || sps.sps_3d_extension_flag || sps.sps_scc_extension_flag
+    if !general_only
+        && (sps.sps_multilayer_extension_flag
+            || sps.sps_3d_extension_flag
+            || sps.sps_scc_extension_flag)
     {
         return Err(BitstreamError::unsupported(
             "HEVC SPS multilayer/3D/SCC extension payloads not supported",
@@ -1826,6 +1852,19 @@ pub fn parse_sps_nal(nal: &[u8]) -> Result<HevcSps, BitstreamError> {
 
 /// Parse a PPS NAL (with two-byte NAL header at index 0..1).
 pub fn parse_pps_nal(nal: &[u8]) -> Result<HevcPps, BitstreamError> {
+    parse_pps(nal, false)
+}
+
+/// Parse the general syntax of a PPS NAL unit (§7.3.2.3.1) and its
+/// range extension, leaving a multilayer (§F.7.3.2.3.4), 3D
+/// (§I.7.3.2.3.7) or screen content coding (§7.3.2.3.3) extension
+/// payload unread — the counterpart of [`parse_sps_nal_general`];
+/// [`parse_pps_nal`] refuses those picture parameter sets.
+pub fn parse_pps_nal_general(nal: &[u8]) -> Result<HevcPps, BitstreamError> {
+    parse_pps(nal, true)
+}
+
+fn parse_pps(nal: &[u8], general_only: bool) -> Result<HevcPps, BitstreamError> {
     if nal.len() < 2 {
         return Err(BitstreamError::unexpected_end(
             "PPS NAL shorter than 2 bytes",
@@ -1942,7 +1981,10 @@ pub fn parse_pps_nal(nal: &[u8]) -> Result<HevcPps, BitstreamError> {
         ext.log2_sao_offset_scale_chroma = r.ue()?;
         pps.range_extension = Some(ext);
     }
-    if pps.pps_multilayer_extension_flag || pps.pps_3d_extension_flag || pps.pps_scc_extension_flag
+    if !general_only
+        && (pps.pps_multilayer_extension_flag
+            || pps.pps_3d_extension_flag
+            || pps.pps_scc_extension_flag)
     {
         return Err(BitstreamError::unsupported(
             "HEVC PPS multilayer/3D/SCC extension payloads not supported",
