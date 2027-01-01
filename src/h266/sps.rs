@@ -792,7 +792,7 @@ impl VvcSps {
 }
 
 /// `size - unit * (a + b)`, `None` on overflow or when nothing is left.
-fn crop(size: u32, a: u32, b: u32, unit: u32) -> Option<u32> {
+pub(super) fn crop(size: u32, a: u32, b: u32, unit: u32) -> Option<u32> {
     let cut = a.checked_add(b)?.checked_mul(unit)?;
     size.checked_sub(cut).filter(|&v| v > 0)
 }

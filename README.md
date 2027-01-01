@@ -150,7 +150,7 @@ crate:
 | - | - | - | - |
 | H.264 | `h264::stream::H264Parser::process_nal` → `H264Event::Slice` (full `SliceHeader`, `first_of_picture`, `slice_data_bit_offset`) | `h264::dpb::Dpb`: `begin_picture` (POC, frame_num gaps, field pairing) → `ref_pic_lists` per slice → `finish_picture` (marking, released keys); `references()` for ReferenceFrames | `h264::scaling::picture_scaling_matrix`, `H264Sps::crop_rect` |
 | HEVC | `hevc::stream::HevcParser::process_nal` → `HevcEvent::Slice` (full `SliceSegmentHeader` incl. `slice_data_byte_offset`, `header_emulation_bytes`, `st_rps_bits`) | `hevc::dpb::HevcDpb`: `begin_picture` (POC, RPS lists, RASL `skip`) → `ref_pic_lists` → `finish_picture`; `end_of_sequence()` | `hevc::scaling::HevcScalingLists::in_effect`, `hevc::slice::tile_sizes_in_ctbs` |
-| H.266 | `h266::stream::VvcParser::process_nal` → `VvcEvent::Slice` (`first_of_picture`, the picture's header through `ph_poc_msb_cycle_val`, its SPS id) | `h266::poc::VvcPocState`: `next` (order count, sequence start, RASL to skip), `end_of_sequence()` | `VvcSps::{cropped_width, cropped_height, max_num_reorder_pics, vui}` |
+| H.266 | `h266::stream::VvcParser::process_nal` → `VvcEvent::Slice` (`first_of_picture`, the picture's header through `ph_poc_msb_cycle_val`, its SPS id and `cropped_size`) | `h266::poc::VvcPocState`: `next` (order count, sequence start, RASL to skip), `end_of_sequence()` | `VvcSps::{cropped_width, cropped_height, max_num_reorder_pics, vui}` |
 | VP9 | `vp9::frame::split_superframe` → `Vp9State::decode_frame_header` | `Vp9State` (slot sizes / colour, persistent LF deltas + segmentation) | `Vp9FrameHeader::{dc_quant, ac_quant, loop_filter_levels}` |
 | AV1 | `av1::iter_obus` → `av1::sequence::parse_sequence_header_obu` / `Av1RefState::parse_frame_header` → `av1::frame::parse_tile_group` | `Av1RefState::update` after the last tile group (or a show_existing header) | `av1::frame::setup_shear` (global-motion validity), film grain in force |
 
@@ -178,6 +178,13 @@ the actual bytes. `walk_length_prefixed` (and the lazy
 NAL units that arrived whole, the bytes they take, and a typed
 `LengthPrefixError` — `TruncatedPrefix` or `Overrun`, with the offset,
 the declared length and what was left — instead of failing the buffer.
+
+For H.266, `VvcParser::new()` follows layer zero. Use
+`VvcParser::for_layer(id)` and a separate `VvcPocState` for each
+additional output layer. `VvcSlice::cropped_size` follows resolution
+changes and the picture's conformance window. The sidecar test checks
+picture order and dimensions for all 2,731 pictures across 96 output
+layers of the 86 staged streams. It does not decode pixels.
 
 `nal::boundary` tells where pictures and access units begin from one
 NAL unit at a time, without a parameter set: `NalCodec::starts_picture`

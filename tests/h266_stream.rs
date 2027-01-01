@@ -362,3 +362,95 @@ fn parameter_set_tables_are_bounded() {
     }
     assert_eq!(parser.sps(3), Some(&sps()));
 }
+
+#[test]
+fn layer_selection_and_picture_size_follow_the_picture_header() {
+    assert!(VvcParser::for_layer(56).is_err());
+    let mut parser = VvcParser::for_layer(50).unwrap();
+    let mut sequence = write_sps_nal(&sps()).unwrap();
+    assert!(matches!(
+        parser.process_nal(&sequence),
+        Ok(VvcEvent::Other(_))
+    ));
+    sequence[0] = 50;
+    assert_eq!(parser.process_nal(&sequence), Ok(VvcEvent::Sps(3)));
+    let picture = |w, h, crop: &str| {
+        nal(
+            NAL_TYPE_PPS,
+            0,
+            50,
+            &format!("000101 0011 0 {} {} {crop}", ue(w), ue(h)),
+        )
+    };
+    parser.process_nal(&picture(1920, 1088, "0")).unwrap();
+    assert_eq!(parser.cropped_size(5), Some((1920, 1080)));
+    parser
+        .process_nal(&nal(NAL_TYPE_PH, 0, 50, &ph_bits(0, 4, None)))
+        .unwrap();
+
+    // A new PPS under the same id applies to the next picture. A
+    // smaller picture does not inherit the sequence's bottom crop.
+    parser.process_nal(&picture(960, 1088, "0")).unwrap();
+    assert_eq!(parser.cropped_size(5), Some((960, 1088)));
+    for first in [true, false] {
+        let VvcEvent::Slice(s) = parser
+            .process_nal(&nal(NAL_TYPE_TRAIL, 0, 50, "0 1"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(s.first_of_picture, first);
+        assert_eq!(s.cropped_size, Some((1920, 1080)));
+    }
+    parser
+        .process_nal(&picture(960, 544, "1 1 010 1 011"))
+        .unwrap();
+    let next = nal(NAL_TYPE_TRAIL, 0, 50, &format!("1 {}", ph_bits(0, 5, None)));
+    let VvcEvent::Slice(slice) = parser.process_nal(&next).unwrap() else {
+        panic!()
+    };
+    assert_eq!(slice.cropped_size, Some((958, 540)));
+
+    let mut partial = pps();
+    partial[0] = 50;
+    parser.process_nal(&partial).unwrap();
+    assert_eq!(parser.sps_id_of_pps(5), Some(3));
+    assert_eq!(parser.cropped_size(5), None);
+    assert_eq!(parser.cropped_size(64), None);
+}
+
+#[test]
+fn out_of_band_geometry_handles_subsampling_and_bad_windows() {
+    use oxideav_bitstream::h266::VvcPps;
+    let mut p = VvcPps::default();
+    p.pps_pic_parameter_set_id = 5;
+    p.pps_seq_parameter_set_id = 3;
+    p.pps_pic_width_in_luma_samples = 960;
+    p.pps_pic_height_in_luma_samples = 544;
+    p.pps_conf_win_offsets = Some((1, 2, 3, 4));
+    let mut s = sps();
+    for (chroma, size) in [
+        (0, (957, 537)),
+        (1, (954, 530)),
+        (2, (954, 537)),
+        (3, (957, 537)),
+    ] {
+        s.sps_chroma_format_idc = chroma;
+        let mut parser = VvcParser::default();
+        parser.insert_pps(&p);
+        assert_eq!(parser.cropped_size(5), None);
+        parser.insert_sps(s.clone());
+        assert_eq!(parser.cropped_size(5), Some(size));
+        assert_eq!(p.cropped_size(&s), Some(size));
+    }
+    p.pps_conf_win_offsets = Some((u32::MAX, 1, 0, 0));
+    assert_eq!(p.cropped_size(&s), None);
+    p.pps_conf_win_offsets = Some((0, 0, 544, 0));
+    assert_eq!(p.cropped_size(&s), None);
+    p.pps_conf_win_offsets = None;
+    p.pps_pic_width_in_luma_samples = 1921;
+    assert_eq!(p.cropped_size(&s), None);
+    p.pps_pic_width_in_luma_samples = 960;
+    p.pps_seq_parameter_set_id = 4;
+    assert_eq!(p.cropped_size(&s), None);
+}

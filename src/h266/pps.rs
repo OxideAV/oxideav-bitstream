@@ -583,6 +583,92 @@ fn parse_partition(r: &mut BitReader<'_>, pps: &VvcPps) -> Result<VvcPpsPartitio
     Ok(p)
 }
 
+/// Parse through the conformance window, shared by the complete walker
+/// and the streaming parser. Parameter-set ids alone may precede a
+/// partial unit, but in that case there is no usable picture size.
+pub(super) fn parse_prefix(r: &mut BitReader<'_>) -> Result<VvcPps, BitstreamError> {
+    let mut p = VvcPps {
+        pps_pic_parameter_set_id: r.u(6) as u8,
+        pps_seq_parameter_set_id: r.u(4) as u8,
+        pps_mixed_nalu_types_in_pic_flag: r.u(1) as u8,
+        pps_pic_width_in_luma_samples: r.ue()?,
+        pps_pic_height_in_luma_samples: r.ue()?,
+        ..Default::default()
+    };
+    if p.pps_pic_width_in_luma_samples == 0 || p.pps_pic_height_in_luma_samples == 0 {
+        return Err(BitstreamError::invalid(
+            "pps_pic_width/height_in_luma_samples must be > 0 (7.4.3.5)",
+        ));
+    }
+    if r.u(1) != 0 {
+        let l = r.ue()?;
+        let rt = r.ue()?;
+        let t = r.ue()?;
+        let b = r.ue()?;
+        p.pps_conf_win_offsets = Some((l, rt, t, b));
+    }
+    if r.bit_pos() > r.total_bits() {
+        return Err(BitstreamError::unexpected_end(
+            "truncated H.266 PPS geometry",
+        ));
+    }
+    Ok(p)
+}
+
+/// The fixed-size part of a PPS that determines its output dimensions.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PictureSize {
+    width: u32,
+    height: u32,
+    offsets: Option<(u32, u32, u32, u32)>,
+}
+
+impl PictureSize {
+    pub(super) fn cropped(self, sps: &super::VvcSps) -> Option<(u32, u32)> {
+        use super::sps::crop;
+        let max = (
+            sps.sps_pic_width_max_in_luma_samples,
+            sps.sps_pic_height_max_in_luma_samples,
+        );
+        if self.width > max.0 || self.height > max.1 {
+            return None;
+        }
+        // §7.4.3.5: inherit the sequence crop only when *both* picture
+        // dimensions equal the maxima. A scaling window is independent.
+        let inherited = if (self.width, self.height) == max {
+            sps.sps_conf_win_offsets
+        } else {
+            None
+        };
+        let (left, right, top, bottom) = self.offsets.or(inherited).unwrap_or_default();
+        let (sx, sy) = sps.chroma_subsampling();
+        Some((
+            crop(self.width, left, right, sx)?,
+            crop(self.height, top, bottom, sy)?,
+        ))
+    }
+}
+
+impl VvcPps {
+    pub(super) fn picture_size(&self) -> PictureSize {
+        PictureSize {
+            width: self.pps_pic_width_in_luma_samples,
+            height: self.pps_pic_height_in_luma_samples,
+            offsets: self.pps_conf_win_offsets,
+        }
+    }
+
+    /// Output width and height in luma samples for this picture's PPS
+    /// and SPS, including the §7.4.3.5 conformance window. Returns `None`
+    /// for mismatched parameter sets, oversize pictures or invalid crops.
+    pub fn cropped_size(&self, sps: &super::VvcSps) -> Option<(u32, u32)> {
+        if self.pps_seq_parameter_set_id != sps.sps_seq_parameter_set_id {
+            return None;
+        }
+        self.picture_size().cropped(sps)
+    }
+}
+
 /// Parse a complete VVC PPS NAL (two-byte NAL header at index 0..1)
 /// per §7.3.2.5, through `rbsp_trailing_bits()`.
 ///
@@ -607,26 +693,7 @@ pub fn parse_pps(nal_body: &[u8]) -> Result<VvcPps, BitstreamError> {
     }
     let rbsp = ebsp_to_rbsp(&nal_body[2..]);
     let mut r = BitReader::new(&rbsp);
-    let mut p = VvcPps {
-        pps_pic_parameter_set_id: r.u(6) as u8,
-        pps_seq_parameter_set_id: r.u(4) as u8,
-        pps_mixed_nalu_types_in_pic_flag: r.u(1) as u8,
-        pps_pic_width_in_luma_samples: r.ue()?,
-        pps_pic_height_in_luma_samples: r.ue()?,
-        ..Default::default()
-    };
-    if p.pps_pic_width_in_luma_samples == 0 || p.pps_pic_height_in_luma_samples == 0 {
-        return Err(BitstreamError::invalid(
-            "pps_pic_width/height_in_luma_samples must be > 0 (7.4.3.5)",
-        ));
-    }
-    if r.u(1) != 0 {
-        let l = r.ue()?;
-        let rt = r.ue()?;
-        let t = r.ue()?;
-        let b = r.ue()?;
-        p.pps_conf_win_offsets = Some((l, rt, t, b));
-    }
+    let mut p = parse_prefix(&mut r)?;
     if r.u(1) != 0 {
         let l = r.se()?;
         let rt = r.se()?;

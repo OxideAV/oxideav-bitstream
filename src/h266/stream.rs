@@ -1,5 +1,5 @@
 //! H.266 stream front-end: bounded parameter-set tables, picture
-//! headers and picture boundaries for the base layer.
+//! headers and picture boundaries for a selected layer.
 //!
 //! [`VvcParser::process_nal`] takes the NAL units of a stream one by
 //! one (two-byte header first, emulation prevention in place) and
@@ -11,11 +11,12 @@
 //!
 //! Hostile input: SPS ids are u(4) and PPS ids u(6) (§7.3.2.4,
 //! §7.3.2.5), so the tables hold 16 and 64 entries and cannot grow. A
-//! PPS is filed by reading its two leading ids only; an SPS is parsed
+//! PPS is read through the conformance window. An SPS is parsed
 //! once, when it arrives (a byte-identical repeat is not parsed again).
 //! Slices are read no further than the picture header fields, so the
 //! cost per slice does not depend on its size.
 
+use super::pps::{PictureSize, parse_prefix};
 use super::{
     NAL_TYPE_AUD, NAL_TYPE_DCI, NAL_TYPE_EOB, NAL_TYPE_EOS, NAL_TYPE_OPI, NAL_TYPE_PH,
     NAL_TYPE_PPS, NAL_TYPE_PREFIX_APS, NAL_TYPE_PREFIX_SEI, NAL_TYPE_RSV_NVCL_26, NAL_TYPE_SPS,
@@ -24,6 +25,7 @@ use super::{
     peek_picture_header_pps_id,
 };
 use crate::BitstreamError;
+use crate::bit_reader::BitReader;
 
 /// Number of `sps_seq_parameter_set_id` values (u(4), §7.3.2.4).
 pub const VVC_SPS_ID_COUNT: usize = 16;
@@ -47,6 +49,10 @@ pub struct VvcSlice {
     pub picture_header: VvcPictureHeader,
     /// `pps_seq_parameter_set_id` of the PPS the picture refers to.
     pub sps_id: u8,
+    /// Output picture size in luma samples at picture-header time,
+    /// including any conformance crop. Absent for a partial PPS or an
+    /// invalid crop.
+    pub cropped_size: Option<(u32, u32)>,
 }
 
 /// What one NAL unit was.
@@ -61,7 +67,7 @@ pub enum VvcEvent {
     Pps(u8),
     /// A `PH_NUT` picture header; the slices that follow use it.
     PictureHeader(VvcPictureHeader),
-    /// A slice of the base layer.
+    /// A slice of the selected layer.
     Slice(Box<VvcSlice>),
     /// A non-VCL unit that can only precede the first VCL NAL unit of
     /// a picture unit (§7.4.2.4.4): AUD, OPI, DCI, prefix APS, prefix
@@ -71,19 +77,29 @@ pub enum VvcEvent {
     EndOfSequence,
     /// `EOB_NUT`.
     EndOfBitstream,
-    /// Anything else, and every unit of a layer above the base layer.
+    /// Anything else, and every unit of a different layer.
     Other(u8),
 }
 
 /// Parameter-set tables and the current picture header.
 #[derive(Debug, Clone)]
 pub struct VvcParser {
+    layer_id: u8,
+    sizes: [Option<PictureSize>; VVC_PPS_ID_COUNT],
     sps: [Option<Box<StoredSps>>; VVC_SPS_ID_COUNT],
     /// `pps_seq_parameter_set_id` by `pps_pic_parameter_set_id`.
     sps_of_pps: [Option<u8>; VVC_PPS_ID_COUNT],
     /// Picture header of the picture unit being read, the id of the
     /// SPS it was read against, and whether a slice has used it yet.
-    current: Option<(VvcPictureHeader, u8, bool)>,
+    current: Option<CurrentPicture>,
+}
+
+#[derive(Debug, Clone)]
+struct CurrentPicture {
+    header: VvcPictureHeader,
+    sps_id: u8,
+    cropped_size: Option<(u32, u32)>,
+    used: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -104,12 +120,44 @@ impl Default for VvcParser {
 }
 
 impl VvcParser {
+    /// Follow layer zero.
     pub fn new() -> Self {
         VvcParser {
+            layer_id: 0,
+            sizes: [None; VVC_PPS_ID_COUNT],
             sps: Default::default(),
             sps_of_pps: [None; VVC_PPS_ID_COUNT],
             current: None,
         }
+    }
+
+    /// Follow a single `nuh_layer_id` (0 through 55, §7.4.2.2).
+    /// Use an independent parser and POC state for each output layer.
+    /// Only units in this layer are processed. Shared parameter sets
+    /// can be supplied with [`Self::insert_sps`] and [`Self::insert_pps`].
+    pub fn for_layer(layer_id: u8) -> Result<Self, BitstreamError> {
+        if layer_id > 55 {
+            return Err(BitstreamError::invalid("H.266 layer id exceeds 55"));
+        }
+        Ok(Self {
+            layer_id,
+            ..Self::new()
+        })
+    }
+
+    /// File an out-of-band PPS. Out-of-range ids are ignored.
+    pub fn insert_pps(&mut self, pps: &super::VvcPps) {
+        let i = usize::from(pps.pps_pic_parameter_set_id);
+        if i < VVC_PPS_ID_COUNT && usize::from(pps.pps_seq_parameter_set_id) < VVC_SPS_ID_COUNT {
+            self.sps_of_pps[i] = Some(pps.pps_seq_parameter_set_id);
+            self.sizes[i] = Some(pps.picture_size());
+        }
+    }
+
+    /// Cropped picture size for the currently filed PPS and SPS.
+    pub fn cropped_size(&self, pps_id: u8) -> Option<(u32, u32)> {
+        let size = (*self.sizes.get(usize::from(pps_id))?)?;
+        size.cropped(self.sps_of_pps(pps_id)?)
     }
 
     /// The stored SPS with `sps_seq_parameter_set_id == id`.
@@ -145,7 +193,7 @@ impl VvcParser {
             return Err(BitstreamError::invalid("H.266 NAL unit header"));
         }
         let t = header.nal_unit_type;
-        if header.nuh_layer_id != 0 {
+        if header.nuh_layer_id != self.layer_id {
             return Ok(VvcEvent::Other(t));
         }
         match t {
@@ -191,6 +239,13 @@ impl VvcParser {
                 };
                 let id = b0 >> 2;
                 self.sps_of_pps[usize::from(id)] = Some((b0 & 3) << 2 | b1 >> 6);
+                // Six ue(v) fields (at most 63 bits each) and 12 fixed
+                // bits fit in 49 bytes, or at most 73 after escaping.
+                // Preserve the id mapping even for an ids-only prefix.
+                let rbsp = super::ebsp_to_rbsp(&nal[2..nal.len().min(2 + 73)]);
+                self.sizes[usize::from(id)] = parse_prefix(&mut BitReader::new(&rbsp))
+                    .ok()
+                    .map(|p| p.picture_size());
                 Ok(VvcEvent::Pps(id))
             }
             NAL_TYPE_PH => {
@@ -200,7 +255,12 @@ impl VvcParser {
                 let sps_id = self.sps_id_of_pps(pps_id).ok_or_else(|| missing(pps_id))?;
                 let sps = self.sps(sps_id).ok_or_else(|| missing(pps_id))?;
                 let ph = parse_picture_header_with_sps(nal, sps)?;
-                self.current = Some((ph.clone(), sps_id, false));
+                self.current = Some(CurrentPicture {
+                    header: ph.clone(),
+                    sps_id,
+                    cropped_size: self.cropped_size(pps_id),
+                    used: false,
+                });
                 Ok(VvcEvent::PictureHeader(ph))
             }
             NAL_TYPE_EOS => {
@@ -218,23 +278,28 @@ impl VvcParser {
 
     fn slice(&mut self, nal: &[u8], t: u8, temporal_id: u8) -> Result<VvcEvent, BitstreamError> {
         let in_slice = parse_slice_picture_header(nal, |pps_id| self.sps_of_pps(pps_id))?;
-        let (picture_header, sps_id, first_of_picture) = match in_slice {
+        let (picture_header, sps_id, first_of_picture, cropped_size) = match in_slice {
             Some(ph) => {
                 // Such a slice is a whole picture (§7.4.2.4.4).
                 self.current = None;
                 let pps_id = ph.ph_pic_parameter_set_id;
                 let sps_id = self.sps_id_of_pps(pps_id).ok_or_else(|| missing(pps_id))?;
-                (ph, sps_id, true)
+                (ph, sps_id, true, self.cropped_size(pps_id))
             }
             None => {
                 // The parameter sets the PH unit was read against stay
                 // the picture's, whatever was filed since.
-                let (ph, sps_id, used) = self.current.as_mut().ok_or_else(|| {
+                let picture = self.current.as_mut().ok_or_else(|| {
                     BitstreamError::invalid("slice without a picture header before it")
                 })?;
-                let first = !*used;
-                *used = true;
-                (ph.clone(), *sps_id, first)
+                let first = !picture.used;
+                picture.used = true;
+                (
+                    picture.header.clone(),
+                    picture.sps_id,
+                    first,
+                    picture.cropped_size,
+                )
             }
         };
         Ok(VvcEvent::Slice(Box::new(VvcSlice {
@@ -243,6 +308,7 @@ impl VvcParser {
             first_of_picture,
             picture_header,
             sps_id,
+            cropped_size,
         })))
     }
 }
