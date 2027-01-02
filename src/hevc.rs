@@ -64,28 +64,7 @@ pub const NAL_TYPE_AUD: u8 = 35;
 /// NAL header at index 0..1, emulation bytes still in place — strip
 /// those with [`ebsp_to_rbsp`] before bit-level parsing).
 pub fn split_annex_b(buf: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    let n = buf.len();
-    let mut last_payload_start: Option<usize> = None;
-    while i < n {
-        let four =
-            i + 3 < n && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1;
-        let three = !four && i + 2 < n && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1;
-        if four || three {
-            if let Some(start) = last_payload_start.take() {
-                out.push(&buf[start..i]);
-            }
-            i += if four { 4 } else { 3 };
-            last_payload_start = Some(i);
-            continue;
-        }
-        i += 1;
-    }
-    if let Some(start) = last_payload_start.take() {
-        out.push(&buf[start..n]);
-    }
-    out
+    crate::nal::annex_b(buf).map(|unit| unit.data).collect()
 }
 
 /// Strip H.265 emulation-prevention `0x03` bytes (7.4.1.1). The

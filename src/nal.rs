@@ -177,6 +177,8 @@ pub fn rbsp_offset_to_ebsp(ebsp: &[u8], rbsp_offset: usize) -> usize {
 
 use crate::BitstreamError;
 
+mod annex_b;
+pub use annex_b::{AnnexB, AnnexBUnit, annex_b};
 pub mod boundary;
 pub mod param_sets;
 pub mod scan;
@@ -405,9 +407,25 @@ pub fn length_prefixed_to_annex_b(
     buf: &[u8],
     length_size: usize,
 ) -> Result<Vec<u8>, BitstreamError> {
-    let nals = split_length_prefixed(buf, length_size)?;
-    let mut out = Vec::with_capacity(buf.len() + nals.len());
-    for nal in nals {
+    if !(1..=4).contains(&length_size) {
+        return Err(LengthPrefixError::LengthSize { length_size }.into());
+    }
+    // Four-byte prefixes are size preserving. With smaller prefixes,
+    // count the extra start-code bytes without collecting the units.
+    let units = length_prefixed(buf, length_size);
+    let mut capacity = buf.len();
+    if length_size < 4 {
+        for unit in units.clone() {
+            unit?;
+            capacity = capacity
+                .checked_add(4 - length_size)
+                .filter(|&size| size <= isize::MAX as usize)
+                .ok_or_else(|| BitstreamError::invalid("Annex-B output too large"))?;
+        }
+    }
+    let mut out = Vec::with_capacity(capacity);
+    for unit in units {
+        let nal = unit?;
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(nal);
     }
@@ -438,39 +456,16 @@ pub fn annex_b_to_length_prefixed(
     };
     let mut out = Vec::with_capacity(buf.len());
     let mut found_any = false;
-    let mut i = 0usize;
-    let n = buf.len();
-    let mut body_start: Option<usize> = None;
-    let flush = |start: usize, end: usize, out: &mut Vec<u8>| -> Result<(), BitstreamError> {
-        let len = end - start;
+    for unit in annex_b(buf) {
+        found_any = true;
+        let len = unit.data.len();
         if len as u64 > max_len {
             return Err(BitstreamError::invalid(format!(
                 "NAL unit of {len} bytes does not fit a {length_size}-byte length prefix"
             )));
         }
-        for shift in (0..length_size).rev() {
-            out.push((len >> (8 * shift)) as u8);
-        }
-        out.extend_from_slice(&buf[start..end]);
-        Ok(())
-    };
-    while i < n {
-        let four =
-            i + 3 < n && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1;
-        let three = !four && i + 2 < n && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1;
-        if four || three {
-            if let Some(start) = body_start.take() {
-                flush(start, i, &mut out)?;
-            }
-            i += if four { 4 } else { 3 };
-            body_start = Some(i);
-            found_any = true;
-            continue;
-        }
-        i += 1;
-    }
-    if let Some(start) = body_start.take() {
-        flush(start, n, &mut out)?;
+        out.extend_from_slice(&(len as u32).to_be_bytes()[4 - length_size..]);
+        out.extend_from_slice(unit.data);
     }
     if !found_any {
         return Err(BitstreamError::invalid(
@@ -577,6 +572,25 @@ mod tests {
     #[test]
     fn rbsp_empty_in_empty_out() {
         assert_eq!(rbsp_to_ebsp(&[]), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn reframing_handles_empty_invalid_and_truncated_prefixes() {
+        for width in 1..=4 {
+            assert!(length_prefixed_to_annex_b(&[], width).unwrap().is_empty());
+            assert_eq!(
+                length_prefixed_to_annex_b(&vec![0; width], width).unwrap(),
+                [0, 0, 0, 1]
+            );
+            let mut truncated = vec![0; 2 * width];
+            truncated[2 * width - 1] = 5;
+            assert!(matches!(
+                length_prefixed_to_annex_b(&truncated, width),
+                Err(BitstreamError::UnexpectedEnd(_))
+            ));
+        }
+        assert!(length_prefixed_to_annex_b(&[], 0).is_err());
+        assert!(length_prefixed_to_annex_b(&[], 5).is_err());
     }
 
     #[test]
