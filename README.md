@@ -252,6 +252,7 @@ except where a parsed record is returned.
 | Can decoding start here | H.264: IDR, or `h264::sei::has_recovery_point`; HEVC: `hevc::is_irap` (+ `hevc::sei::has_recovery_point`); H.266: IRAP / GDR types, `VvcPoc::starts_sequence` |
 | Display order | `h264::poc` (incl. MMCO 5 via `SliceHeader::has_mmco5`), `hevc::dpb`, `h266::poc` |
 | First bytes of a payload without a copy | `nal::rbsp_head`, `nal::RbspBytes`, `nal::sei_payload_types` |
+| Borrow an unescaped payload and inspect SEI messages with their byte offsets | `nal::ebsp_to_rbsp_cow`, `nal::sei_messages` |
 | MPEG-2 picture kind, field pictures, repeat flags | `mpeg2::parse_picture` → `Mpeg2Picture` (`is_b_picture`, `is_completed_by`, `top_field_first`, `display_periods`) |
 | MPEG-4 Part 2 VOP kind and configuration prefix | `mpeg4part2::{vop_coding_type, configuration_headers, headers_before_first_vop, has_video_object_layer}` |
 | MPEG-4 Part 2 size, time base, pixel aspect, B-VOPs, interlace | `mpeg4part2::find_video_object_layer` → `Mpeg4VideoObjectLayer` (through `obmc_disable`); `profile_and_level_indication` |

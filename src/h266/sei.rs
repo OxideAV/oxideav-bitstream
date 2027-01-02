@@ -24,7 +24,7 @@
 //! dispatch table are surfaced raw as [`VvcSei::Unknown`] — §D.2.2
 //! requires decoders to skip unrecognised SEI payloads.
 
-use super::{NAL_TYPE_PREFIX_SEI, NAL_TYPE_SUFFIX_SEI, ebsp_to_rbsp, parse_nal_header};
+use super::{NAL_TYPE_PREFIX_SEI, NAL_TYPE_SUFFIX_SEI, parse_nal_header};
 use crate::BitstreamError;
 use crate::bit_reader::BitReader;
 use crate::bit_writer::BitWriter;
@@ -62,68 +62,20 @@ impl SeiMessage {
 /// Parse one `sei_message()` starting at `*i`, advancing `*i` past
 /// it.
 fn parse_one_sei_message(rbsp: &[u8], i: &mut usize) -> Result<SeiMessage, BitstreamError> {
-    let mut payload_type: u64 = 0;
-    while *i < rbsp.len() && rbsp[*i] == 0xFF {
-        payload_type += 255;
-        *i += 1;
-    }
-    if *i >= rbsp.len() {
-        return Err(BitstreamError::unexpected_end(
-            "SEI message truncated in payloadType",
-        ));
-    }
-    payload_type += rbsp[*i] as u64;
-    *i += 1;
-
-    let mut payload_size: u64 = 0;
-    while *i < rbsp.len() && rbsp[*i] == 0xFF {
-        payload_size += 255;
-        *i += 1;
-    }
-    if *i >= rbsp.len() {
-        return Err(BitstreamError::unexpected_end(
-            "SEI message truncated in payloadSize",
-        ));
-    }
-    payload_size += rbsp[*i] as u64;
-    *i += 1;
-
-    let end = i
-        .checked_add(payload_size as usize)
-        .ok_or_else(|| BitstreamError::invalid("SEI payloadSize overflow"))?;
-    if end > rbsp.len() {
-        return Err(BitstreamError::unexpected_end(format!(
-            "SEI payloadSize={payload_size} overruns RBSP ({} bytes left)",
-            rbsp.len() - *i
-        )));
-    }
-    let payload_type = u32::try_from(payload_type)
-        .map_err(|_| BitstreamError::invalid("SEI payloadType exceeds u32"))?;
-    let msg = SeiMessage {
-        payload_type,
-        payload: rbsp[*i..end].to_vec(),
-    };
-    *i = end;
-    Ok(msg)
+    let m = crate::nal::read_sei_message(rbsp, i)?;
+    Ok(SeiMessage::new(m.payload_type, m.payload.to_vec()))
 }
 
 /// Split an SEI RBSP into raw messages (§7.3.2.9 / §7.3.6 framing).
 /// Identical accumulation rule to H.264 / HEVC; declared sizes are
 /// validated against the remaining bytes before slicing.
 pub fn parse_sei_rbsp(rbsp: &[u8]) -> Result<Vec<SeiMessage>, BitstreamError> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    loop {
-        out.push(parse_one_sei_message(rbsp, &mut i)?);
-        // more_rbsp_data(): stop when only the trailing-bits byte
-        // (0x80) — possibly followed by zero padding — remains.
-        let rest = &rbsp[i..];
-        let significant = rest.iter().rev().skip_while(|&&b| b == 0).count();
-        if significant == 0 || (significant == 1 && rest[0] == 0x80) {
-            break;
-        }
-    }
-    Ok(out)
+    crate::nal::sei_messages(rbsp)
+        .map(|msg| {
+            let msg = msg?;
+            Ok(SeiMessage::new(msg.payload_type, msg.payload.to_vec()))
+        })
+        .collect()
 }
 
 /// Parse a prefix- or suffix-SEI NAL (two-byte NAL header at index
@@ -141,7 +93,7 @@ pub fn parse_sei_nal(nal_body: &[u8]) -> Result<Vec<SeiMessage>, BitstreamError>
             header.nal_unit_type
         )));
     }
-    let rbsp = ebsp_to_rbsp(&nal_body[2..]);
+    let rbsp = crate::nal::ebsp_to_rbsp_cow(&nal_body[2..]);
     parse_sei_rbsp(&rbsp)
 }
 

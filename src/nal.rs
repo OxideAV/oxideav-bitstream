@@ -46,20 +46,33 @@
 /// the input is never mutated and shorter buffers are handled by the
 /// natural loop termination.
 pub fn ebsp_to_rbsp(ebsp: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ebsp.len());
-    let mut i = 0;
-    let n = ebsp.len();
-    while i < n {
-        if i + 2 < n && ebsp[i] == 0 && ebsp[i + 1] == 0 && ebsp[i + 2] == 3 {
-            out.push(0);
-            out.push(0);
-            i += 3;
-        } else {
-            out.push(ebsp[i]);
-            i += 1;
+    ebsp_to_rbsp_cow(ebsp).into_owned()
+}
+
+/// Remove emulation prevention, borrowing unchanged input when possible.
+/// Pass the bytes after the NAL header. The output is identical to
+/// [`ebsp_to_rbsp`].
+pub fn ebsp_to_rbsp_cow(ebsp: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    if !ebsp.contains(&3) {
+        return Cow::Borrowed(ebsp);
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, &b) in ebsp.iter().enumerate().skip(2) {
+        if b == 3 && ebsp[i - 2..i] == [0, 0] {
+            if start == 0 {
+                out.reserve(ebsp.len() - 1);
+            }
+            out.extend_from_slice(&ebsp[start..i]);
+            start = i + 1;
         }
     }
-    out
+    if start == 0 {
+        return Cow::Borrowed(ebsp);
+    }
+    out.extend_from_slice(&ebsp[start..]);
+    Cow::Owned(out)
 }
 
 /// Insert `emulation_prevention_three_byte` (`0x03`) bytes into an RBSP
@@ -167,6 +180,9 @@ use crate::BitstreamError;
 pub mod boundary;
 pub mod param_sets;
 pub mod scan;
+mod sei;
+pub(crate) use sei::read_message as read_sei_message;
+pub use sei::{SeiMessageRef, SeiMessages, sei_messages};
 
 pub use boundary::{AccessUnitTracker, access_unit_ranges};
 
